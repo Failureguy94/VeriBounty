@@ -7,12 +7,35 @@ declare_id!("36aWnuK3fcbHBXhuSDZcEwgnZhgcQKdB9Drgkj8twUMW");
 const SEED_BOUNTY: &[u8] = b"bounty";
 const SEED_ESCROW_VAULT: &[u8] = b"escrow_vault";
 const SEED_REPUTATION: &[u8] = b"reputation";
+const SEED_VALIDATOR: &[u8] = b"validator";
+const SEED_VALIDATOR_POOL: &[u8] = b"validator_pool";
+const SEED_ROUND: &[u8] = b"round";
+const SEED_VOTE: &[u8] = b"vote";
+
+/// Stake a validator needs to be allowed to vote.
+pub const MIN_VALIDATOR_STAKE: u64 = 1_000_000_000;
+/// Stake locked by each vote, and lost if the vote disagrees with the final result.
+pub const VOTE_SLASH_LAMPORTS: u64 = 250_000_000;
+/// Votes needed before the auditor may act. Odd, so there is always a majority.
+pub const VOTES_REQUIRED: u8 = 3;
+/// Share of the bounty stake paid to the validators who voted with the result.
+pub const REVIEW_FEE_BPS: u64 = 500;
+/// After this long without a settled round, the resolver may step in.
+#[cfg(not(feature = "short-window"))]
+pub const REVIEW_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// Test builds only. `deploy.sh` never enables this feature.
+#[cfg(feature = "short-window")]
+pub const REVIEW_WINDOW_SECS: i64 = 12;
 
 pub const MAX_EVIDENCE_IPFS_HASH_LEN: usize = 128;
 
-/// Only this wallet may resolve bounties. Its secret key must never be committed;
+/// Only this wallet may settle escalated bounties. Its secret key must never be committed;
 /// keep it outside the repo (e.g. ~/.config/solana/veribounty-resolver.json).
 pub const TRUSTED_RESOLVER: Pubkey = pubkey!("GFEJ3s8AmahS1SPCsrSAetSc2e8VYAGXfVTJcxF45nKE");
+
+/// Key held by the backend's AI auditor. It can only confirm the validators'
+/// majority or escalate to the resolver; it can never choose a different outcome.
+pub const TRUSTED_AUDITOR: Pubkey = pubkey!("DeK9xfzLNwzbqXDwfC9LP3YmJ1cpqguJ74wjKWciYUAF");
 
 #[program]
 pub mod veri_bounty {
@@ -112,83 +135,205 @@ pub mod veri_bounty {
         Ok(())
     }
 
-    pub fn resolve_bounty(ctx: Context<ResolveBounty>, resolution: Resolution) -> Result<()> {
-        let bounty = &mut ctx.accounts.bounty;
+    // ─── Validators ─────────────────────────────────────────────────────────
 
-        // A verdict can be accepted or rejected. A claimed bounty with no verdict
-        // (abandoned by the fact-checker) can only be rejected, refunding the submitter.
-        match (bounty.status, resolution) {
-            (BountyStatus::VerdictSubmitted, _) => {}
-            (BountyStatus::Claimed, Resolution::Rejected) => {}
-            (BountyStatus::Claimed, Resolution::Accepted) => {
-                return err!(ErrorCode::CannotAcceptWithoutVerdict)
-            }
-            _ => return err!(ErrorCode::BountyNotReadyForResolution),
-        }
+    /// Become a validator, or top up an existing stake.
+    pub fn deposit_validator(ctx: Context<DepositValidator>, lamports: u64) -> Result<()> {
+        require_gt!(lamports, 0, ErrorCode::InvalidStakeAmount);
 
-        let payout_lamports = bounty.stake_lamports;
-        require_gte!(
-            ctx.accounts.escrow_vault.to_account_info().lamports(),
-            payout_lamports,
-            ErrorCode::InsufficientEscrowBalance
+        let validator = &mut ctx.accounts.validator;
+        validator.wallet = ctx.accounts.wallet.key();
+        validator.bump = ctx.bumps.validator;
+        validator.stake = checked_add(validator.stake, lamports)?;
+        require_gte!(validator.stake, MIN_VALIDATOR_STAKE, ErrorCode::ValidatorStakeTooLow);
+
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.wallet.to_account_info(),
+                    to: ctx.accounts.pool.to_account_info(),
+                },
+            ),
+            lamports,
+        )?;
+
+        emit!(ValidatorStakeChanged { wallet: validator.wallet, stake: validator.stake });
+        Ok(())
+    }
+
+    /// Withdraw stake that is not locked by an unsettled vote.
+    pub fn withdraw_validator(ctx: Context<WithdrawValidator>, lamports: u64) -> Result<()> {
+        require_gt!(lamports, 0, ErrorCode::InvalidStakeAmount);
+
+        let validator = &mut ctx.accounts.validator;
+        let available = checked_sub(validator.stake, validator.locked)?;
+        require_gte!(available, lamports, ErrorCode::ValidatorStakeLocked);
+        validator.stake = checked_sub(validator.stake, lamports)?;
+
+        let signer_seeds: [&[u8]; 2] = [SEED_VALIDATOR_POOL, &[ctx.bumps.pool]];
+        invoke_signed(
+            &system_instruction::transfer(ctx.accounts.pool.key, ctx.accounts.wallet.key, lamports),
+            &[
+                ctx.accounts.pool.to_account_info(),
+                ctx.accounts.wallet.to_account_info(),
+                ctx.accounts.system_program.to_account_info(),
+            ],
+            &[&signer_seeds],
+        )?;
+
+        emit!(ValidatorStakeChanged { wallet: validator.wallet, stake: validator.stake });
+        Ok(())
+    }
+
+    /// Open the review of a submitted verdict. Anyone may call this; the app sends
+    /// it in the same transaction as `submit_verdict`.
+    pub fn open_round(ctx: Context<OpenRound>) -> Result<()> {
+        require!(
+            ctx.accounts.bounty.status == BountyStatus::VerdictSubmitted,
+            ErrorCode::BountyNotReadyForResolution
         );
 
-        match resolution {
-            Resolution::Accepted => {
-                transfer_from_escrow(
-                    ctx.accounts.escrow_vault.to_account_info(),
-                    ctx.accounts.fact_checker.to_account_info(),
-                    ctx.accounts.system_program.to_account_info(),
-                    payout_lamports,
-                    &bounty.key(),
-                    bounty.vault_bump,
-                )?;
+        let round = &mut ctx.accounts.round;
+        round.bounty = ctx.accounts.bounty.key();
+        round.deadline = Clock::get()?
+            .unix_timestamp
+            .checked_add(REVIEW_WINDOW_SECS)
+            .ok_or(ErrorCode::MathOverflow)?;
+        round.status = RoundStatus::Voting;
+        round.bump = ctx.bumps.round;
 
-                upsert_reputation(
-                    ctx.program_id,
-                    &ctx.accounts.resolver,
-                    &ctx.accounts.fact_checker.key(),
-                    &ctx.accounts.reputation.to_account_info(),
-                    &ctx.accounts.system_program,
-                )?;
-            }
-            Resolution::Rejected => {
-                transfer_from_escrow(
-                    ctx.accounts.escrow_vault.to_account_info(),
-                    ctx.accounts.submitter.to_account_info(),
-                    ctx.accounts.system_program.to_account_info(),
-                    payout_lamports,
-                    &bounty.key(),
-                    bounty.vault_bump,
-                )?;
-            }
+        emit!(RoundOpened { bounty: round.bounty, deadline: round.deadline });
+        Ok(())
+    }
+
+    /// Vote on whether the fact-checker's verdict should be accepted.
+    pub fn cast_vote(ctx: Context<CastVote>, approve: bool) -> Result<()> {
+        let wallet = ctx.accounts.wallet.key();
+        let bounty = &ctx.accounts.bounty;
+        require_keys_neq!(wallet, bounty.submitter, ErrorCode::ValidatorHasConflict);
+        require_keys_neq!(wallet, bounty.fact_checker, ErrorCode::ValidatorHasConflict);
+
+        let round = &mut ctx.accounts.round;
+        require!(round.status == RoundStatus::Voting, ErrorCode::VotingClosed);
+        require!(
+            Clock::get()?.unix_timestamp <= round.deadline,
+            ErrorCode::VotingClosed
+        );
+
+        let validator = &mut ctx.accounts.validator;
+        require_gte!(validator.stake, MIN_VALIDATOR_STAKE, ErrorCode::ValidatorStakeTooLow);
+        let available = checked_sub(validator.stake, validator.locked)?;
+        require_gte!(available, VOTE_SLASH_LAMPORTS, ErrorCode::ValidatorStakeLocked);
+        validator.locked = checked_add(validator.locked, VOTE_SLASH_LAMPORTS)?;
+
+        let vote = &mut ctx.accounts.vote;
+        vote.bounty = bounty.key();
+        vote.wallet = wallet;
+        vote.approve = approve;
+        vote.bump = ctx.bumps.vote;
+
+        if approve {
+            round.approvals += 1;
+        } else {
+            round.rejections += 1;
+        }
+        if round.approvals + round.rejections >= VOTES_REQUIRED {
+            round.status = RoundStatus::AwaitingAudit;
         }
 
-        // Return any vault rent dust to the original submitter.
-        let vault_balance = ctx.accounts.escrow_vault.to_account_info().lamports();
-        if vault_balance > 0 {
-            transfer_from_escrow(
-                ctx.accounts.escrow_vault.to_account_info(),
-                ctx.accounts.submitter.to_account_info(),
-                ctx.accounts.system_program.to_account_info(),
-                vault_balance,
-                &bounty.key(),
-                bounty.vault_bump,
-            )?;
+        emit!(VoteCast { bounty: vote.bounty, wallet, approve });
+        Ok(())
+    }
+
+    /// The AI auditor confirms the validators' majority, which settles the bounty,
+    /// or escalates it to the resolver.
+    pub fn audit_round(ctx: Context<AuditRound>, confirm: bool) -> Result<()> {
+        require!(
+            ctx.accounts.settlement.round.status == RoundStatus::AwaitingAudit,
+            ErrorCode::RoundNotAwaitingAudit
+        );
+
+        if !confirm {
+            ctx.accounts.settlement.round.status = RoundStatus::Escalated;
+            emit!(RoundEscalated { bounty: ctx.accounts.settlement.bounty.key() });
+            return Ok(());
         }
+
+        let round = &ctx.accounts.settlement.round;
+        let resolution = if round.approvals > round.rejections {
+            Resolution::Accepted
+        } else {
+            Resolution::Rejected
+        };
+        ctx.accounts
+            .settlement
+            .settle(ctx.program_id, &ctx.accounts.auditor, resolution)
+    }
+
+    /// The resolver decides a bounty the auditor escalated, or one whose review
+    /// window ran out (too few votes, or no audit).
+    pub fn resolve_escalated(ctx: Context<ResolveEscalated>, resolution: Resolution) -> Result<()> {
+        let round = &ctx.accounts.settlement.round;
+        let expired = Clock::get()?.unix_timestamp > round.deadline;
+        require!(
+            round.status == RoundStatus::Escalated
+                || (expired && round.status != RoundStatus::Settled),
+            ErrorCode::RoundStillInReview
+        );
+        ctx.accounts
+            .settlement
+            .settle(ctx.program_id, &ctx.accounts.resolver, resolution)
+    }
+
+    /// Pay or penalise one vote once its bounty is settled, and close the vote
+    /// account. Anyone may call this; the rent goes back to the validator.
+    pub fn settle_vote(ctx: Context<SettleVote>) -> Result<()> {
+        let round = &ctx.accounts.round;
+        require!(round.status == RoundStatus::Settled, ErrorCode::RoundNotSettled);
+
+        let validator = &mut ctx.accounts.validator;
+        let won = Some(ctx.accounts.vote.approve) == round.accepted;
+        validator.locked = checked_sub(validator.locked, VOTE_SLASH_LAMPORTS)?;
+        if won {
+            validator.stake = checked_add(validator.stake, round.reward_per_winner)?;
+            validator.earned = checked_add(validator.earned, round.reward_per_winner)?;
+            validator.correct = checked_add(validator.correct, 1)?;
+        } else {
+            validator.stake = checked_sub(validator.stake, VOTE_SLASH_LAMPORTS)?;
+            validator.slashed = checked_add(validator.slashed, VOTE_SLASH_LAMPORTS)?;
+            validator.wrong = checked_add(validator.wrong, 1)?;
+        }
+
+        emit!(VoteSettled { bounty: round.bounty, wallet: validator.wallet, won });
+        Ok(())
+    }
+
+    /// Refund a bounty whose fact-checker claimed it but never gave a verdict.
+    pub fn refund_abandoned(ctx: Context<RefundAbandoned>) -> Result<()> {
+        let bounty = &mut ctx.accounts.bounty;
+        require!(bounty.status == BountyStatus::Claimed, ErrorCode::BountyNotClaimed);
+
+        transfer_from_escrow(
+            ctx.accounts.escrow_vault.to_account_info(),
+            ctx.accounts.submitter.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+            ctx.accounts.escrow_vault.lamports(),
+            &bounty.key(),
+            bounty.vault_bump,
+        )?;
 
         bounty.status = BountyStatus::Resolved;
-        bounty.resolution = Some(resolution);
+        bounty.resolution = Some(Resolution::Rejected);
 
         emit!(BountyResolved {
             bounty: bounty.key(),
             resolver: ctx.accounts.resolver.key(),
-            resolution,
-            payout_lamports,
+            resolution: Resolution::Rejected,
+            payout_lamports: bounty.stake_lamports,
             fact_checker: bounty.fact_checker,
             submitter: bounty.submitter,
         });
-
         Ok(())
     }
 
@@ -216,6 +361,90 @@ pub mod veri_bounty {
             refunded_lamports,
         });
 
+        Ok(())
+    }
+}
+
+fn checked_add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b).ok_or_else(|| error!(ErrorCode::MathOverflow))
+}
+
+fn checked_sub(a: u64, b: u64) -> Result<u64> {
+    a.checked_sub(b).ok_or_else(|| error!(ErrorCode::MathOverflow))
+}
+
+impl<'info> Settlement<'info> {
+    /// Pay out the escrow and fix what each vote is worth. The fee goes to the
+    /// pool, where `settle_vote` later credits it to the validators who won.
+    fn settle(&mut self, program_id: &Pubkey, payer: &Signer<'info>, resolution: Resolution) -> Result<()> {
+        require!(
+            self.bounty.status == BountyStatus::VerdictSubmitted,
+            ErrorCode::BountyNotReadyForResolution
+        );
+
+        let accepted = resolution == Resolution::Accepted;
+        let (winners, losers) = if accepted {
+            (self.round.approvals, self.round.rejections)
+        } else {
+            (self.round.rejections, self.round.approvals)
+        };
+
+        let stake = self.bounty.stake_lamports;
+        require_gte!(self.escrow_vault.lamports(), stake, ErrorCode::InsufficientEscrowBalance);
+
+        // Nobody to pay means no fee: the full stake goes to the recipient, and any
+        // penalties stay in the pool.
+        let (fee, reward) = if winners == 0 {
+            (0, 0)
+        } else {
+            let fee = (stake as u128 * REVIEW_FEE_BPS as u128 / 10_000) as u64;
+            let penalties = losers as u64 * VOTE_SLASH_LAMPORTS;
+            (fee, checked_add(fee, penalties)? / winners as u64)
+        };
+        let payout = checked_sub(stake, fee)?;
+
+        let bounty_key = self.bounty.key();
+        let vault_bump = self.bounty.vault_bump;
+        let vault = self.escrow_vault.to_account_info();
+        let system = self.system_program.to_account_info();
+        let recipient = if accepted {
+            self.fact_checker.to_account_info()
+        } else {
+            self.submitter.to_account_info()
+        };
+
+        transfer_from_escrow(vault.clone(), recipient, system.clone(), payout, &bounty_key, vault_bump)?;
+        transfer_from_escrow(vault.clone(), self.pool.to_account_info(), system.clone(), fee, &bounty_key, vault_bump)?;
+        // The vault's own rent goes back to the submitter.
+        let rent = vault.lamports();
+        transfer_from_escrow(vault, self.submitter.to_account_info(), system, rent, &bounty_key, vault_bump)?;
+
+        if accepted {
+            upsert_reputation(
+                program_id,
+                payer,
+                &self.fact_checker.key(),
+                &self.reputation.to_account_info(),
+                &self.system_program,
+            )?;
+        }
+
+        self.round.status = RoundStatus::Settled;
+        self.round.accepted = Some(accepted);
+        self.round.fee_lamports = fee;
+        self.round.reward_per_winner = reward;
+
+        self.bounty.status = BountyStatus::Resolved;
+        self.bounty.resolution = Some(resolution);
+
+        emit!(BountyResolved {
+            bounty: bounty_key,
+            resolver: payer.key(),
+            resolution,
+            payout_lamports: payout,
+            fact_checker: self.bounty.fact_checker,
+            submitter: self.bounty.submitter,
+        });
         Ok(())
     }
 }
@@ -363,8 +592,156 @@ pub struct SubmitVerdict<'info> {
 }
 
 #[derive(Accounts)]
-pub struct ResolveBounty<'info> {
+pub struct DepositValidator<'info> {
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = 8 + Validator::INIT_SPACE,
+        seeds = [SEED_VALIDATOR, wallet.key().as_ref()],
+        bump
+    )]
+    pub validator: Account<'info, Validator>,
+    #[account(mut, seeds = [SEED_VALIDATOR_POOL], bump)]
+    pub pool: SystemAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct WithdrawValidator<'info> {
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+    #[account(
+        mut,
+        has_one = wallet,
+        seeds = [SEED_VALIDATOR, wallet.key().as_ref()],
+        bump = validator.bump
+    )]
+    pub validator: Account<'info, Validator>,
+    #[account(mut, seeds = [SEED_VALIDATOR_POOL], bump)]
+    pub pool: SystemAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct OpenRound<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(
+        seeds = [SEED_BOUNTY, bounty.submitter.as_ref(), bounty.bounty_id.to_le_bytes().as_ref()],
+        bump = bounty.bump
+    )]
+    pub bounty: Account<'info, Bounty>,
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Round::INIT_SPACE,
+        seeds = [SEED_ROUND, bounty.key().as_ref()],
+        bump
+    )]
+    pub round: Account<'info, Round>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CastVote<'info> {
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+    #[account(
+        seeds = [SEED_BOUNTY, bounty.submitter.as_ref(), bounty.bounty_id.to_le_bytes().as_ref()],
+        bump = bounty.bump
+    )]
+    pub bounty: Box<Account<'info, Bounty>>,
+    #[account(mut, seeds = [SEED_ROUND, bounty.key().as_ref()], bump = round.bump)]
+    pub round: Account<'info, Round>,
+    #[account(
+        mut,
+        has_one = wallet,
+        seeds = [SEED_VALIDATOR, wallet.key().as_ref()],
+        bump = validator.bump
+    )]
+    pub validator: Account<'info, Validator>,
+    #[account(
+        init,
+        payer = wallet,
+        space = 8 + Vote::INIT_SPACE,
+        seeds = [SEED_VOTE, bounty.key().as_ref(), wallet.key().as_ref()],
+        bump
+    )]
+    pub vote: Account<'info, Vote>,
+    pub system_program: Program<'info, System>,
+}
+
+/// Accounts needed to pay out a reviewed bounty, shared by the auditor and resolver.
+#[derive(Accounts)]
+pub struct Settlement<'info> {
+    #[account(
+        mut,
+        seeds = [SEED_BOUNTY, bounty.submitter.as_ref(), bounty.bounty_id.to_le_bytes().as_ref()],
+        bump = bounty.bump
+    )]
+    pub bounty: Box<Account<'info, Bounty>>,
+    #[account(mut, seeds = [SEED_ROUND, bounty.key().as_ref()], bump = round.bump)]
+    pub round: Box<Account<'info, Round>>,
+    #[account(
+        mut,
+        seeds = [SEED_ESCROW_VAULT, bounty.key().as_ref()],
+        bump = bounty.vault_bump
+    )]
+    pub escrow_vault: SystemAccount<'info>,
+    #[account(mut, seeds = [SEED_VALIDATOR_POOL], bump)]
+    pub pool: SystemAccount<'info>,
+    #[account(mut, address = bounty.submitter @ ErrorCode::InvalidSubmitterAccount)]
+    pub submitter: SystemAccount<'info>,
+    #[account(mut, address = bounty.fact_checker @ ErrorCode::InvalidFactCheckerAccount)]
+    pub fact_checker: SystemAccount<'info>,
+    /// CHECK: PDA at seeds ["reputation", fact_checker], verified and created/updated in-program.
+    #[account(mut)]
+    pub reputation: AccountInfo<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AuditRound<'info> {
+    #[account(mut, address = TRUSTED_AUDITOR @ ErrorCode::UnauthorizedAuditor)]
+    pub auditor: Signer<'info>,
+    pub settlement: Settlement<'info>,
+}
+
+#[derive(Accounts)]
+pub struct ResolveEscalated<'info> {
     #[account(mut, address = TRUSTED_RESOLVER @ ErrorCode::UnauthorizedResolver)]
+    pub resolver: Signer<'info>,
+    pub settlement: Settlement<'info>,
+}
+
+#[derive(Accounts)]
+pub struct SettleVote<'info> {
+    #[account(seeds = [SEED_ROUND, vote.bounty.as_ref()], bump = round.bump)]
+    pub round: Account<'info, Round>,
+    #[account(
+        mut,
+        close = wallet,
+        has_one = wallet,
+        seeds = [SEED_VOTE, vote.bounty.as_ref(), wallet.key().as_ref()],
+        bump = vote.bump
+    )]
+    pub vote: Account<'info, Vote>,
+    #[account(
+        mut,
+        has_one = wallet,
+        seeds = [SEED_VALIDATOR, wallet.key().as_ref()],
+        bump = validator.bump
+    )]
+    pub validator: Account<'info, Validator>,
+    #[account(mut)]
+    pub wallet: SystemAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct RefundAbandoned<'info> {
+    #[account(address = TRUSTED_RESOLVER @ ErrorCode::UnauthorizedResolver)]
     pub resolver: Signer<'info>,
     #[account(
         mut,
@@ -380,11 +757,6 @@ pub struct ResolveBounty<'info> {
     pub escrow_vault: SystemAccount<'info>,
     #[account(mut, address = bounty.submitter @ ErrorCode::InvalidSubmitterAccount)]
     pub submitter: SystemAccount<'info>,
-    #[account(mut, address = bounty.fact_checker @ ErrorCode::InvalidFactCheckerAccount)]
-    pub fact_checker: SystemAccount<'info>,
-    /// CHECK: PDA at seeds ["reputation", fact_checker], created/updated in-program.
-    #[account(mut)]
-    pub reputation: AccountInfo<'info>,
     pub system_program: Program<'info, System>,
 }
 
@@ -433,6 +805,54 @@ pub struct UserReputation {
     pub wallet: Pubkey,
     pub score: u64,
     pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Validator {
+    pub wallet: Pubkey,
+    /// Lamports this validator owns in the pool, including `locked`.
+    pub stake: u64,
+    /// Part of `stake` held against votes that have not been settled yet.
+    pub locked: u64,
+    pub earned: u64,
+    pub slashed: u64,
+    pub correct: u64,
+    pub wrong: u64,
+    pub bump: u8,
+}
+
+/// Validators' review of one submitted verdict.
+#[account]
+#[derive(InitSpace)]
+pub struct Round {
+    pub bounty: Pubkey,
+    pub approvals: u8,
+    pub rejections: u8,
+    pub deadline: i64,
+    pub status: RoundStatus,
+    /// Final result, set when the round is settled.
+    pub accepted: Option<bool>,
+    pub fee_lamports: u64,
+    pub reward_per_winner: u64,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Vote {
+    pub bounty: Pubkey,
+    pub wallet: Pubkey,
+    pub approve: bool,
+    pub bump: u8,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, InitSpace)]
+pub enum RoundStatus {
+    Voting,
+    AwaitingAudit,
+    Escalated,
+    Settled,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, InitSpace)]
@@ -488,6 +908,37 @@ pub struct BountyCancelled {
     pub refunded_lamports: u64,
 }
 
+#[event]
+pub struct ValidatorStakeChanged {
+    pub wallet: Pubkey,
+    pub stake: u64,
+}
+
+#[event]
+pub struct RoundOpened {
+    pub bounty: Pubkey,
+    pub deadline: i64,
+}
+
+#[event]
+pub struct VoteCast {
+    pub bounty: Pubkey,
+    pub wallet: Pubkey,
+    pub approve: bool,
+}
+
+#[event]
+pub struct RoundEscalated {
+    pub bounty: Pubkey,
+}
+
+#[event]
+pub struct VoteSettled {
+    pub bounty: Pubkey,
+    pub wallet: Pubkey,
+    pub won: bool,
+}
+
 #[error_code]
 pub enum ErrorCode {
     #[msg("Stake amount must be greater than zero")]
@@ -518,6 +969,20 @@ pub enum ErrorCode {
     ReputationAccountInvalid,
     #[msg("Math overflow")]
     MathOverflow,
-    #[msg("A bounty without a submitted verdict can only be rejected (refunded)")]
-    CannotAcceptWithoutVerdict,
+    #[msg("Only the trusted auditor can confirm or escalate a review")]
+    UnauthorizedAuditor,
+    #[msg("Validators need at least 1 SOL staked")]
+    ValidatorStakeTooLow,
+    #[msg("Not enough unlocked stake: part of it is held against unsettled votes")]
+    ValidatorStakeLocked,
+    #[msg("You can't review a bounty you submitted or fact-checked")]
+    ValidatorHasConflict,
+    #[msg("Voting on this verdict has closed")]
+    VotingClosed,
+    #[msg("This review is not waiting for an audit")]
+    RoundNotAwaitingAudit,
+    #[msg("This verdict is still being reviewed by validators")]
+    RoundStillInReview,
+    #[msg("This review has not been settled yet")]
+    RoundNotSettled,
 }

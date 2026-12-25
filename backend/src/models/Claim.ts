@@ -1,7 +1,5 @@
 import { InferSchemaType, Model, Schema, model, models } from "mongoose";
 
-export const claimStatuses = ["open", "claimed", "verdict_submitted", "resolved"] as const;
-
 const claimSchema = new Schema(
   {
     claimText: {
@@ -34,20 +32,10 @@ const claimSchema = new Schema(
       required: true,
       min: 0
     },
-    status: {
-      type: String,
-      enum: claimStatuses,
-      default: "open",
-      index: true
-    },
     createdAt: {
       type: Date,
       default: Date.now,
       immutable: true
-    },
-    expiresAt: {
-      type: Date,
-      default: () => new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
     },
     bountyPDA: {
       type: String,

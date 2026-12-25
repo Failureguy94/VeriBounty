@@ -29,6 +29,7 @@ pnpm-debug.log*
 # Secret keypairs — never commit (the resolver key lives in ~/.config/solana/)
 /tests/resolver.json
 *-resolver.json
+*-auditor.json
 
 # Local validator ledger / logs created by `anchor test`
 /.anchor/
