@@ -4,6 +4,9 @@ import { useAnchorWallet, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import toast from 'react-hot-toast';
 import { submitClaim } from '../lib/blockchain';
+import { errorMessage } from '../lib/toast';
+import { REVIEW_FEE } from '../lib/anchorClient';
+import DevnetHelp from '../components/DevnetHelp';
 import { CATEGORIES } from '../lib/constants';
 import { explorerUrl, formatSol } from '../lib/format';
 import { Address, Button, Container, DetailList, Field, PageHeader, Panel, buttonClasses } from '../components/ui';
@@ -26,12 +29,17 @@ type Errors = Partial<Record<keyof FormData, string>>;
 
 const EMPTY_FORM: FormData = { claim: '', description: '', stakeAmount: '', category: CATEGORIES[0], tags: '' };
 
+const parseTags = (tags: string) => tags.split(',').map(t => t.trim()).filter(Boolean);
+
 const validate = (form: FormData): Errors => {
   const errors: Errors = {};
   const stake = parseFloat(form.stakeAmount);
   if (form.claim.trim().length < CLAIM_MIN) errors.claim = `Write at least ${CLAIM_MIN} characters.`;
   if (form.description.trim().length < CONTEXT_MIN) errors.description = `Write at least ${CONTEXT_MIN} characters.`;
   if (Number.isNaN(stake) || stake < MIN_STAKE) errors.stakeAmount = `The minimum stake is ${MIN_STAKE} SOL.`;
+  if (parseTags(form.tags).length > 10 || parseTags(form.tags).some(t => t.length > 30)) {
+    errors.tags = 'Use up to 10 tags of 30 characters each.';
+  }
   return errors;
 };
 
@@ -46,7 +54,6 @@ const SubmitClaimPage = () => {
     txSignature: string;
     bountyPda: string;
     stake: number;
-    metadataSaved: boolean;
   } | null>(null);
 
   const handleChange = (e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
@@ -68,7 +75,7 @@ const SubmitClaimPage = () => {
 
     const stake = parseFloat(form.stakeAmount);
     setLoading(true);
-    const toastId = toast.loading('Waiting for wallet approval…');
+    const toastId = toast.loading('Saving your claim. This can take a minute if the server was asleep…');
 
     try {
       const result = await submitClaim({
@@ -77,21 +84,15 @@ const SubmitClaimPage = () => {
         description: form.description.trim(),
         stakeAmount: stake,
         category: form.category,
-        tags: form.tags.split(',').map(t => t.trim()).filter(Boolean),
+        tags: parseTags(form.tags),
+        onSaved: () => toast.loading('Waiting for wallet approval…', { id: toastId }),
       });
       toast.dismiss(toastId);
-      setSuccess({ txSignature: result.txSignature, bountyPda: result.bountyPda, stake, metadataSaved: result.metadataSaved });
+      setSuccess({ txSignature: result.txSignature, bountyPda: result.bountyPda, stake });
       window.scrollTo({ top: 0 });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Transaction failed';
-      // System program error 0x1 = insufficient funds for the escrow transfer
-      if (/insufficient lamports|no record of a prior credit|custom program error: 0x1$/im.test(msg)) {
-        toast.error('Not enough SOL in your wallet for this stake.', { id: toastId });
-      } else if (msg.includes('User rejected')) {
-        toast.error('Transaction cancelled.', { id: toastId });
-      } else {
-        toast.error(msg, { id: toastId });
-      }
+      console.error(err);
+      toast.error(errorMessage(err), { id: toastId, duration: 7000 });
     } finally {
       setLoading(false);
     }
@@ -107,13 +108,6 @@ const SubmitClaimPage = () => {
             title="Your claim is open for fact-checking"
             description={<p>{formatSol(success.stake)} is now locked in escrow. You can cancel and get it back until someone claims the bounty.</p>}
           />
-
-          {!success.metadataSaved && (
-            <p className="mt-6 rounded border border-pending/30 bg-pending-wash px-4 py-3 text-sm text-pending">
-              The bounty exists on-chain, but its text couldn't be saved to the server, so it will show without a
-              description. Keep the transaction link below.
-            </p>
-          )}
 
           <div className="mt-6">
             <DetailList
@@ -162,8 +156,9 @@ const SubmitClaimPage = () => {
           title="Submit a claim"
           description={
             <p>
-              Describe a claim you want verified and lock SOL as the reward. The stake stays in escrow until a
-              verdict is accepted or rejected, and you can cancel any time before someone claims it.
+              Describe a claim you want verified and lock SOL as the reward. You can cancel for a full refund any time
+              before someone claims it. After validators review the verdict, {REVIEW_FEE * 100}% of the stake goes to them.
+              The rest pays the fact-checker, or returns to you if the verdict is rejected.
             </p>
           }
         />
@@ -176,6 +171,8 @@ const SubmitClaimPage = () => {
             </div>
           </Panel>
         )}
+
+        <DevnetHelp className="mt-6" />
 
         <form onSubmit={handleSubmit} noValidate className="mt-8 space-y-6">
           <Field
@@ -251,7 +248,7 @@ const SubmitClaimPage = () => {
             </Field>
           </div>
 
-          <Field label="Tags" htmlFor="tags" optional hint="Separate with commas.">
+          <Field label="Tags" htmlFor="tags" optional hint="Separate with commas." error={errors.tags}>
             <input
               id="tags"
               name="tags"

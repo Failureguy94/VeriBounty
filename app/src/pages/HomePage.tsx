@@ -2,15 +2,16 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import type { Bounty, ChainStatus } from '../types';
-import { fetchBounties } from '../lib/blockchain';
+import { loadBounties, payoutOf } from '../lib/blockchain';
 import { CATEGORIES } from '../lib/constants';
 import { formatSol } from '../lib/format';
+import DevnetHelp from '../components/DevnetHelp';
 import BountyRow from '../components/BountyRow';
 import { STATUS_LABELS } from '../components/StatusBadge';
 import { Button, Container, EmptyState, PageHeader, Skeleton, StatGrid, buttonClasses } from '../components/ui';
 
 type StatusFilter = ChainStatus | 'all';
-type SortKey = 'newest' | 'stake' | 'evidence';
+type SortKey = 'newest' | 'stake';
 
 const STATUS_FILTERS: StatusFilter[] = ['all', 'open', 'in-review', 'verdict-submitted', 'resolved'];
 
@@ -27,8 +28,10 @@ const HomePage = () => {
   const load = () => {
     setLoading(true);
     setFailed(false);
-    fetchBounties()
-      .then(setBounties)
+    loadBounties(data => {
+      setBounties(data);
+      setLoading(false);
+    })
       .catch(err => {
         console.error(err);
         setFailed(true);
@@ -45,7 +48,7 @@ const HomePage = () => {
       active: unresolved.length,
       inEscrow: unresolved.reduce((sum, b) => sum + b.stakeAmount, 0),
       resolved: bounties.length - unresolved.length,
-      paidOut: accepted.reduce((sum, b) => sum + b.stakeAmount, 0),
+      paidOut: accepted.reduce((sum, b) => sum + payoutOf(b), 0),
     };
   }, [bounties]);
 
@@ -69,8 +72,7 @@ const HomePage = () => {
       )
       .sort((a, b) => {
         if (sortBy === 'stake') return b.stakeAmount - a.stakeAmount;
-        if (sortBy === 'evidence') return b.totalSubmissions - a.totalSubmissions;
-        return b.createdAt - a.createdAt;
+        return (b.createdAt ?? 0) - (a.createdAt ?? 0);
       });
   }, [bounties, search, category, status, sortBy]);
 
@@ -91,8 +93,8 @@ const HomePage = () => {
         description={
           <p>
             Stake SOL on a claim you want checked. A fact-checker claims it, investigates and submits a
-            verdict. The stake is paid to them once the verdict is accepted, or returned to you if it is
-            rejected.
+            verdict, and staked validators review it. If they accept it the stake pays the fact-checker,
+            otherwise it comes back to you, minus a 5% review fee.
           </p>
         }
         actions={
@@ -112,6 +114,8 @@ const HomePage = () => {
           ]}
         />
       </div>
+
+      <DevnetHelp className="mt-6" />
 
       <section className="mt-14" aria-labelledby="bounties-heading">
         <h2 id="bounties-heading" className="font-serif text-2xl font-semibold text-ink">
@@ -152,7 +156,6 @@ const HomePage = () => {
           >
             <option value="newest">Newest first</option>
             <option value="stake">Highest stake</option>
-            <option value="evidence">Most evidence</option>
           </select>
         </div>
 

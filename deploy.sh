@@ -3,7 +3,7 @@
 # Run from the repo root: bash deploy.sh
 #
 # Builds the program, upgrades it in place on devnet (same program ID), and
-# copies the fresh IDL into the frontend.
+# copies the fresh IDL into the frontend and backend.
 
 set -euo pipefail
 
@@ -71,9 +71,24 @@ echo ""
 echo "🚀 Deploying to Devnet..."
 solana program deploy --program-id "$PROGRAM_KEYPAIR" "$SO"
 
-# 6. Ship the IDL to the frontend
+# 6. Ship the IDL to the frontend and backend
 cp target/idl/veri_bounty.json app/src/lib/veri_bounty_idl.json
-echo "📄 Copied IDL → app/src/lib/veri_bounty_idl.json"
+cp target/idl/veri_bounty.json backend/src/idl/veri_bounty.json
+echo "📄 Copied IDL → app/src/lib and backend/src/idl"
+
+# 7. Keep the validator pool above the rent minimum, so rounding dust can never
+#    block the last withdrawal, and give the AI auditor SOL for transaction fees.
+top_up() { # address, minimum SOL, label
+  local have
+  have=$(solana balance "$1" 2>/dev/null | awk '{print $1}')
+  if python3 -c "import sys; sys.exit(0 if ${have:-0} < $2 else 1)"; then
+    echo "💧 Funding $3 with $2 SOL"
+    solana transfer --allow-unfunded-recipient "$1" "$2" > /dev/null
+  fi
+}
+top_up "$(solana find-program-derived-address "$PROGRAM_ID" string:validator_pool | awk '{print $1}')" 0.01 "validator pool"
+AUDITOR=$(grep -A0 'TRUSTED_AUDITOR' programs/veri_bounty/src/lib.rs | grep -o 'pubkey!("[^"]*' | cut -d'"' -f2)
+top_up "$AUDITOR" 0.1 "AI auditor"
 
 echo ""
 echo "✅ Program deployed!"

@@ -8,6 +8,165 @@
   },
   "instructions": [
     {
+      "name": "audit_round",
+      "docs": [
+        "The AI auditor confirms the validators' majority, which settles the bounty,",
+        "or escalates it to the resolver."
+      ],
+      "discriminator": [
+        66,
+        233,
+        41,
+        132,
+        85,
+        197,
+        183,
+        123
+      ],
+      "accounts": [
+        {
+          "name": "auditor",
+          "writable": true,
+          "signer": true,
+          "address": "DeK9xfzLNwzbqXDwfC9LP3YmJ1cpqguJ74wjKWciYUAF"
+        },
+        {
+          "name": "settlement",
+          "accounts": [
+            {
+              "name": "bounty",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      98,
+                      111,
+                      117,
+                      110,
+                      116,
+                      121
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty.submitter",
+                    "account": "Bounty"
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty.bounty_id",
+                    "account": "Bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "round",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      114,
+                      111,
+                      117,
+                      110,
+                      100
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "escrow_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      101,
+                      115,
+                      99,
+                      114,
+                      111,
+                      119,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "pool",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      118,
+                      97,
+                      108,
+                      105,
+                      100,
+                      97,
+                      116,
+                      111,
+                      114,
+                      95,
+                      112,
+                      111,
+                      111,
+                      108
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "submitter",
+              "writable": true
+            },
+            {
+              "name": "fact_checker",
+              "writable": true
+            },
+            {
+              "name": "reputation",
+              "writable": true
+            },
+            {
+              "name": "system_program",
+              "address": "11111111111111111111111111111111"
+            }
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "confirm",
+          "type": "bool"
+        }
+      ]
+    },
+    {
       "name": "cancel_bounty",
       "docs": [
         "Submitter withdraws an unclaimed bounty: the full escrow is refunded and",
@@ -96,6 +255,143 @@
         }
       ],
       "args": []
+    },
+    {
+      "name": "cast_vote",
+      "docs": [
+        "Vote on whether the fact-checker's verdict should be accepted."
+      ],
+      "discriminator": [
+        20,
+        212,
+        15,
+        189,
+        69,
+        180,
+        69,
+        151
+      ],
+      "accounts": [
+        {
+          "name": "wallet",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "validator"
+          ]
+        },
+        {
+          "name": "bounty",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  98,
+                  111,
+                  117,
+                  110,
+                  116,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bounty.submitter",
+                "account": "Bounty"
+              },
+              {
+                "kind": "account",
+                "path": "bounty.bounty_id",
+                "account": "Bounty"
+              }
+            ]
+          }
+        },
+        {
+          "name": "round",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bounty"
+              }
+            ]
+          }
+        },
+        {
+          "name": "validator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vote",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  111,
+                  116,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bounty"
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "approve",
+          "type": "bool"
+        }
+      ]
     },
     {
       "name": "claim_bounty",
@@ -237,21 +533,188 @@
       ]
     },
     {
-      "name": "resolve_bounty",
+      "name": "deposit_validator",
+      "docs": [
+        "Become a validator, or top up an existing stake."
+      ],
       "discriminator": [
-        207,
-        43,
-        93,
-        238,
-        222,
-        184,
-        79,
-        219
+        214,
+        127,
+        141,
+        154,
+        233,
+        137,
+        62,
+        182
+      ],
+      "accounts": [
+        {
+          "name": "wallet",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "validator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114,
+                  95,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "open_round",
+      "docs": [
+        "Open the review of a submitted verdict. Anyone may call this; the app sends",
+        "it in the same transaction as `submit_verdict`."
+      ],
+      "discriminator": [
+        66,
+        235,
+        123,
+        240,
+        8,
+        35,
+        185,
+        159
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "bounty",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  98,
+                  111,
+                  117,
+                  110,
+                  116,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bounty.submitter",
+                "account": "Bounty"
+              },
+              {
+                "kind": "account",
+                "path": "bounty.bounty_id",
+                "account": "Bounty"
+              }
+            ]
+          }
+        },
+        {
+          "name": "round",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bounty"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "refund_abandoned",
+      "docs": [
+        "Refund a bounty whose fact-checker claimed it but never gave a verdict."
+      ],
+      "discriminator": [
+        40,
+        66,
+        70,
+        102,
+        16,
+        221,
+        37,
+        101
       ],
       "accounts": [
         {
           "name": "resolver",
-          "writable": true,
           "signer": true,
           "address": "GFEJ3s8AmahS1SPCsrSAetSc2e8VYAGXfVTJcxF45nKE"
         },
@@ -318,16 +781,162 @@
           "writable": true
         },
         {
-          "name": "fact_checker",
-          "writable": true
-        },
-        {
-          "name": "reputation",
-          "writable": true
-        },
-        {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "resolve_escalated",
+      "docs": [
+        "The resolver decides a bounty the auditor escalated, or one whose review",
+        "window ran out (too few votes, or no audit)."
+      ],
+      "discriminator": [
+        239,
+        183,
+        18,
+        95,
+        119,
+        38,
+        158,
+        5
+      ],
+      "accounts": [
+        {
+          "name": "resolver",
+          "writable": true,
+          "signer": true,
+          "address": "GFEJ3s8AmahS1SPCsrSAetSc2e8VYAGXfVTJcxF45nKE"
+        },
+        {
+          "name": "settlement",
+          "accounts": [
+            {
+              "name": "bounty",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      98,
+                      111,
+                      117,
+                      110,
+                      116,
+                      121
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty.submitter",
+                    "account": "Bounty"
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty.bounty_id",
+                    "account": "Bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "round",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      114,
+                      111,
+                      117,
+                      110,
+                      100
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "escrow_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      101,
+                      115,
+                      99,
+                      114,
+                      111,
+                      119,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bounty"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "pool",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      118,
+                      97,
+                      108,
+                      105,
+                      100,
+                      97,
+                      116,
+                      111,
+                      114,
+                      95,
+                      112,
+                      111,
+                      111,
+                      108
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "submitter",
+              "writable": true
+            },
+            {
+              "name": "fact_checker",
+              "writable": true
+            },
+            {
+              "name": "reputation",
+              "writable": true
+            },
+            {
+              "name": "system_program",
+              "address": "11111111111111111111111111111111"
+            }
+          ]
         }
       ],
       "args": [
@@ -340,6 +949,108 @@
           }
         }
       ]
+    },
+    {
+      "name": "settle_vote",
+      "docs": [
+        "Pay or penalise one vote once its bounty is settled, and close the vote",
+        "account. Anyone may call this; the rent goes back to the validator."
+      ],
+      "discriminator": [
+        28,
+        56,
+        217,
+        57,
+        155,
+        251,
+        104,
+        65
+      ],
+      "accounts": [
+        {
+          "name": "round",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vote.bounty",
+                "account": "Vote"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vote",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  111,
+                  116,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vote.bounty",
+                "account": "Vote"
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "validator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "wallet",
+          "writable": true,
+          "relations": [
+            "vote",
+            "validator"
+          ]
+        }
+      ],
+      "args": []
     },
     {
       "name": "submit_verdict",
@@ -398,6 +1109,95 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "name": "withdraw_validator",
+      "docs": [
+        "Withdraw stake that is not locked by an unsettled vote."
+      ],
+      "discriminator": [
+        73,
+        175,
+        146,
+        162,
+        146,
+        174,
+        152,
+        16
+      ],
+      "accounts": [
+        {
+          "name": "wallet",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "validator"
+          ]
+        },
+        {
+          "name": "validator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  108,
+                  105,
+                  100,
+                  97,
+                  116,
+                  111,
+                  114,
+                  95,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        }
+      ]
     }
   ],
   "accounts": [
@@ -412,6 +1212,45 @@
         69,
         242,
         234
+      ]
+    },
+    {
+      "name": "Round",
+      "discriminator": [
+        87,
+        127,
+        165,
+        51,
+        73,
+        78,
+        116,
+        174
+      ]
+    },
+    {
+      "name": "Validator",
+      "discriminator": [
+        108,
+        40,
+        172,
+        51,
+        190,
+        198,
+        22,
+        15
+      ]
+    },
+    {
+      "name": "Vote",
+      "discriminator": [
+        96,
+        91,
+        104,
+        57,
+        145,
+        35,
+        172,
+        155
       ]
     }
   ],
@@ -469,6 +1308,45 @@
       ]
     },
     {
+      "name": "RoundEscalated",
+      "discriminator": [
+        227,
+        228,
+        132,
+        24,
+        4,
+        41,
+        39,
+        113
+      ]
+    },
+    {
+      "name": "RoundOpened",
+      "discriminator": [
+        99,
+        173,
+        228,
+        72,
+        142,
+        57,
+        109,
+        178
+      ]
+    },
+    {
+      "name": "ValidatorStakeChanged",
+      "discriminator": [
+        98,
+        154,
+        149,
+        167,
+        38,
+        119,
+        147,
+        174
+      ]
+    },
+    {
       "name": "VerdictSubmitted",
       "discriminator": [
         152,
@@ -479,6 +1357,32 @@
         91,
         243,
         209
+      ]
+    },
+    {
+      "name": "VoteCast",
+      "discriminator": [
+        39,
+        53,
+        195,
+        104,
+        188,
+        17,
+        225,
+        213
+      ]
+    },
+    {
+      "name": "VoteSettled",
+      "discriminator": [
+        200,
+        105,
+        231,
+        25,
+        223,
+        154,
+        5,
+        30
       ]
     }
   ],
@@ -555,8 +1459,43 @@
     },
     {
       "code": 6014,
-      "name": "CannotAcceptWithoutVerdict",
-      "msg": "A bounty without a submitted verdict can only be rejected (refunded)"
+      "name": "UnauthorizedAuditor",
+      "msg": "Only the trusted auditor can confirm or escalate a review"
+    },
+    {
+      "code": 6015,
+      "name": "ValidatorStakeTooLow",
+      "msg": "Validators need at least 1 SOL staked"
+    },
+    {
+      "code": 6016,
+      "name": "ValidatorStakeLocked",
+      "msg": "Not enough unlocked stake: part of it is held against unsettled votes"
+    },
+    {
+      "code": 6017,
+      "name": "ValidatorHasConflict",
+      "msg": "You can't review a bounty you submitted or fact-checked"
+    },
+    {
+      "code": 6018,
+      "name": "VotingClosed",
+      "msg": "Voting on this verdict has closed"
+    },
+    {
+      "code": 6019,
+      "name": "RoundNotAwaitingAudit",
+      "msg": "This review is not waiting for an audit"
+    },
+    {
+      "code": 6020,
+      "name": "RoundStillInReview",
+      "msg": "This verdict is still being reviewed by validators"
+    },
+    {
+      "code": 6021,
+      "name": "RoundNotSettled",
+      "msg": "This review has not been settled yet"
     }
   ],
   "types": [
@@ -751,6 +1690,172 @@
       }
     },
     {
+      "name": "Round",
+      "docs": [
+        "Validators' review of one submitted verdict."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          },
+          {
+            "name": "approvals",
+            "type": "u8"
+          },
+          {
+            "name": "rejections",
+            "type": "u8"
+          },
+          {
+            "name": "deadline",
+            "type": "i64"
+          },
+          {
+            "name": "status",
+            "type": {
+              "defined": {
+                "name": "RoundStatus"
+              }
+            }
+          },
+          {
+            "name": "accepted",
+            "docs": [
+              "Final result, set when the round is settled."
+            ],
+            "type": {
+              "option": "bool"
+            }
+          },
+          {
+            "name": "fee_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "reward_per_winner",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RoundEscalated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RoundOpened",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          },
+          {
+            "name": "deadline",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RoundStatus",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Voting"
+          },
+          {
+            "name": "AwaitingAudit"
+          },
+          {
+            "name": "Escalated"
+          },
+          {
+            "name": "Settled"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Validator",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "stake",
+            "docs": [
+              "Lamports this validator owns in the pool, including `locked`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "locked",
+            "docs": [
+              "Part of `stake` held against votes that have not been settled yet."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "earned",
+            "type": "u64"
+          },
+          {
+            "name": "slashed",
+            "type": "u64"
+          },
+          {
+            "name": "correct",
+            "type": "u64"
+          },
+          {
+            "name": "wrong",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ValidatorStakeChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "stake",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "VerdictSubmitted",
       "type": {
         "kind": "struct",
@@ -770,6 +1875,70 @@
           {
             "name": "evidence_ipfs_hash",
             "type": "string"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Vote",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "approve",
+            "type": "bool"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "VoteCast",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "approve",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "VoteSettled",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bounty",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "won",
+            "type": "bool"
           }
         ]
       }

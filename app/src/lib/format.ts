@@ -4,6 +4,9 @@ export const formatSol = (sol: number): string =>
 export const formatDate = (ts: number): string =>
   new Date(ts).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 
+export const formatDateTime = (ts: number): string =>
+  new Date(ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
 export const shortAddress = (address: string, chars = 4): string =>
   address.length > chars * 2 + 1 ? `${address.slice(0, chars)}…${address.slice(-chars)}` : address;
 

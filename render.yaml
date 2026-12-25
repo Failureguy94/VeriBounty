@@ -21,5 +21,9 @@ services:
         sync: false   # Set in Render dashboard (optional)
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
+      - key: GEMINI_AUDIT_MODEL
+        value: gemini-2.5-flash-lite
+      - key: AUDITOR_KEYPAIR
+        sync: false   # Contents of the AI auditor's keypair file. Set in Render dashboard
       - key: CORS_ORIGIN
         sync: false   # Your Vercel frontend URL(s), comma-separated

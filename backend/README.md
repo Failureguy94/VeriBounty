@@ -12,11 +12,12 @@ Node.js + Express + TypeScript backend with MongoDB Atlas (Mongoose) and Zod val
 
 ## Endpoints
 
-- `POST /claims` - create claim
-- `GET /claims` - list claims (`?status=open|claimed|verdict_submitted|resolved`)
-- `GET /claims/:bountyPDA` - get single claim
-- `POST /evidence` - submit evidence
-- `GET /reputation/:wallet` - get wallet reputation
+- `POST /claims` - save a claim's text (must match the bounty address)
+- `GET /claims`, `GET /claims/:bountyPDA`
+- `POST /evidence` - copy a verdict's evidence from the chain
+- `GET /evidence`, `GET /evidence/:bountyPDA`
+- `POST /audit/:bountyPDA` - run the AI check once voting is over, then settle votes
+- `GET /audit/:bountyPDA` - the AI's reasoning, or `null`
 
 ## Health
 
