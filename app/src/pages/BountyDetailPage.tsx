@@ -1,13 +1,25 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useAnchorWallet, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import toast from 'react-hot-toast';
 import { ArrowLeft } from 'lucide-react';
-import type { Bounty } from '../types';
-import { cancelBounty, claimBounty, fetchBountyById, resolveBounty, submitVerdict } from '../lib/blockchain';
-import { TRUSTED_RESOLVER } from '../lib/anchorClient';
+import type { AnchorWallet } from '@solana/wallet-adapter-react';
+import type { Bounty, Resolution } from '../types';
+import {
+  cancelBounty,
+  claimBounty,
+  fetchReviewStatus,
+  loadBounty,
+  refundAbandoned,
+  requestAudit,
+  resolveEscalated,
+  submitVerdict,
+} from '../lib/blockchain';
+import { REVIEW_FEE, TRUSTED_RESOLVER } from '../lib/anchorClient';
+import { runTx } from '../lib/toast';
 import { formatDate, formatSol } from '../lib/format';
+import ReviewPanel from '../components/ReviewPanel';
 import StatusBadge from '../components/StatusBadge';
 import {
   Address,
@@ -22,7 +34,12 @@ import {
   buttonClasses,
 } from '../components/ui';
 
+type Busy = 'claim' | 'verdict' | 'cancel' | 'refund' | Resolution;
+type Action = { wallet: AnchorWallet; bountyPda: string };
+
+/** The program limits evidence to this many bytes. */
 const EVIDENCE_MAX = 128;
+const byteLength = (s: string) => new TextEncoder().encode(s).length;
 
 const isUrl = (s: string) => /^https?:\/\/\S+$/i.test(s);
 
@@ -45,112 +62,93 @@ const BountyDetailPage = () => {
   const [bounty, setBounty] = useState<Bounty | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [claiming, setClaiming] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [resolving, setResolving] = useState<'accepted' | 'rejected' | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState<Busy | null>(null);
 
   const [verdictChoice, setVerdictChoice] = useState<boolean | null>(null);
   const [evidenceText, setEvidenceText] = useState('');
-  const [submittingVerdict, setSubmittingVerdict] = useState(false);
 
-  const loadBounty = () => {
+  const load = useCallback(() => {
     if (!id) return;
-    setLoading(true);
-    fetchBountyById(id)
-      .then(setBounty)
-      .catch(() => setBounty(null))
+    loadBounty(id, next =>
+      setBounty(prev =>
+        // On a refresh, keep showing the text we have until the backend answers.
+        next?.textLoading && prev && !prev.textLoading
+          ? { ...prev, ...next, claim: prev.claim, description: prev.description, category: prev.category, tags: prev.tags, createdAt: prev.createdAt, evidence: prev.evidence, preScreen: prev.preScreen, textLoading: false }
+          : next,
+      ),
+    )
+      .catch(err => {
+        console.error(err);
+        setFailed(true);
+      })
       .finally(() => setLoading(false));
+  }, [id]);
+
+  useEffect(() => {
+    setLoading(true);
+    setFailed(false);
+    setBounty(null);
+    load();
+  }, [load]);
+
+  // While a review is moving, watch the chain and nudge the backend's AI check.
+  const reviewStatus = bounty?.review?.status;
+  const voteCount = (bounty?.review?.approvals ?? 0) + (bounty?.review?.rejections ?? 0);
+  useEffect(() => {
+    if (!id || (reviewStatus !== 'voting' && reviewStatus !== 'awaiting-audit')) return;
+    if (reviewStatus === 'awaiting-audit') requestAudit(id);
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      fetchReviewStatus(id)
+        .then(next => {
+          if (next && (next.status !== reviewStatus || next.approvals + next.rejections !== voteCount)) load();
+        })
+        .catch(() => undefined);
+    }, reviewStatus === 'voting' ? 15_000 : 5_000);
+    return () => clearInterval(timer);
+  }, [id, reviewStatus, voteCount, load]);
+
+  // ── Actions ──────────────────────────────────────────────────
+
+  const act = async (name: Busy, pending: string, success: string, action: (a: Action) => Promise<unknown>) => {
+    if (!anchorWallet || !bounty) return false;
+    setBusy(name);
+    const done = await runTx(pending, success, () => action({ wallet: anchorWallet, bountyPda: bounty.id }));
+    if (done && name !== 'cancel') load();
+    setBusy(null);
+    return done;
   };
 
-  useEffect(loadBounty, [id]);
+  const handleClaim = () =>
+    act('claim', 'Waiting for wallet approval…', 'Bounty claimed. You are now its fact-checker.', claimBounty);
 
-  const showTxError = (err: unknown, toastId: string) => {
-    const msg = err instanceof Error ? err.message : 'Transaction failed';
-    if (msg.includes('User rejected')) toast.error('Transaction cancelled.', { id: toastId });
-    else toast.error(msg, { id: toastId });
-  };
-
-  // ── Actions ──────────────────────────────────────────────────────────────────
-
-  const handleClaim = async () => {
-    if (!anchorWallet || !bounty) return;
-    setClaiming(true);
-    const toastId = toast.loading('Waiting for wallet approval…');
-    try {
-      const sig = await claimBounty({ wallet: anchorWallet, bountyPda: bounty.id });
-      toast.success('Bounty claimed. You are now its fact-checker.', { id: toastId });
-      console.log('Claim tx:', sig);
-      loadBounty();
-    } catch (err) {
-      showTxError(err, toastId);
-    } finally {
-      setClaiming(false);
-    }
-  };
-
-  const handleSubmitVerdict = async () => {
-    if (!anchorWallet || !bounty || verdictChoice === null) return;
+  const handleSubmitVerdict = () => {
     const evidence = evidenceText.trim();
-    if (!evidence || evidence.length > EVIDENCE_MAX) {
-      toast.error(`Evidence must be 1–${EVIDENCE_MAX} characters.`);
+    if (verdictChoice === null || !evidence) return;
+    if (byteLength(evidence) > EVIDENCE_MAX) {
+      toast.error('That evidence is too long. Use a link or a shorter summary.');
       return;
     }
-    setSubmittingVerdict(true);
-    const toastId = toast.loading('Submitting verdict…');
-    try {
-      const result = await submitVerdict({
-        wallet: anchorWallet,
-        bountyPda: bounty.id,
-        verdict: verdictChoice,
-        evidenceIpfsHash: evidence,
-      });
-      if (result.evidenceSaved) toast.success('Verdict submitted.', { id: toastId });
-      else toast.error('Verdict is on-chain, but the evidence log could not be saved.', { id: toastId, duration: 8000 });
-      console.log('Verdict tx:', result.txSignature);
-      loadBounty();
-    } catch (err) {
-      showTxError(err, toastId);
-    } finally {
-      setSubmittingVerdict(false);
-    }
+    return act('verdict', 'Submitting verdict…', 'Verdict submitted. Validators can now review it.', a =>
+      submitVerdict({ ...a, verdict: verdictChoice, evidence }),
+    );
   };
 
-  const handleResolve = async (resolution: 'accepted' | 'rejected') => {
-    if (!anchorWallet || !bounty) return;
-    setResolving(resolution);
-    const toastId = toast.loading('Resolving bounty…');
-    try {
-      const sig = await resolveBounty({ wallet: anchorWallet, bountyPda: bounty.id, resolution });
-      toast.success(
-        resolution === 'accepted'
-          ? 'Verdict accepted. The fact-checker has been paid.'
-          : 'Stake returned to the submitter.',
-        { id: toastId },
-      );
-      console.log('Resolve tx:', sig);
-      loadBounty();
-    } catch (err) {
-      showTxError(err, toastId);
-    } finally {
-      setResolving(null);
-    }
-  };
+  const handleResolve = (resolution: Resolution) =>
+    act(
+      resolution,
+      'Resolving bounty…',
+      resolution === 'accepted' ? 'Verdict accepted. The fact-checker has been paid.' : 'Verdict rejected. The stake went back to the submitter.',
+      a => resolveEscalated({ ...a, resolution }),
+    );
+
+  const handleRefund = () => act('refund', 'Refunding…', 'Stake returned to the submitter.', refundAbandoned);
 
   const handleCancel = async () => {
-    if (!anchorWallet || !bounty) return;
     if (!window.confirm('Cancel this bounty and return your stake?')) return;
-    setCancelling(true);
-    const toastId = toast.loading('Cancelling bounty…');
-    try {
-      const sig = await cancelBounty({ wallet: anchorWallet, bountyPda: bounty.id });
-      toast.success('Bounty cancelled. Your stake has been returned.', { id: toastId });
-      console.log('Cancel tx:', sig);
-      navigate('/'); // the bounty account is closed on-chain
-    } catch (err) {
-      showTxError(err, toastId);
-    } finally {
-      setCancelling(false);
-    }
+    const done = await act('cancel', 'Cancelling bounty…', 'Bounty cancelled. Your stake has been returned.', cancelBounty);
+    if (done) navigate('/'); // the bounty account is closed on-chain
   };
 
   // ── Loading / not found ──────────────────────────────────────────────────────
@@ -170,6 +168,19 @@ const BountyDetailPage = () => {
             <Skeleton className="h-56" />
           </div>
         </div>
+      </Container>
+    );
+  }
+
+  if (!bounty && failed) {
+    return (
+      <Container className="py-16">
+        <EmptyState
+          title="Couldn't load this bounty"
+          action={<Button variant="secondary" onClick={() => window.location.reload()}>Try again</Button>}
+        >
+          The Solana devnet RPC didn't respond. This is usually temporary.
+        </EmptyState>
       </Container>
     );
   }
@@ -194,6 +205,9 @@ const BountyDetailPage = () => {
   const isFactChecker = !!bounty.factChecker && walletAddr === bounty.factChecker;
   const isResolver = walletAddr === TRUSTED_RESOLVER.toBase58();
   const stake = formatSol(bounty.stakeAmount);
+  const afterFee = formatSol(bounty.stakeAmount * (1 - REVIEW_FEE));
+  const { review } = bounty;
+  const resolverCanDecide = !!review && review.status !== 'settled' && (review.status === 'escalated' || Date.now() > review.deadline);
 
   const resolutionText =
     bounty.resolution === 'accepted'
@@ -224,7 +238,7 @@ const BountyDetailPage = () => {
             <p className="mb-4 text-sm text-ink-2">
               Nobody has claimed this yet. You can cancel it and get your {stake} back.
             </p>
-            <Button variant="danger" loading={cancelling} onClick={handleCancel} className="w-full">
+            <Button variant="danger" loading={busy === 'cancel'} onClick={handleCancel} className="w-full">
               Cancel and refund
             </Button>
           </>
@@ -236,9 +250,10 @@ const BountyDetailPage = () => {
         body: (
           <>
             <p className="mb-4 text-sm text-ink-2">
-              Claiming makes you the only wallet that can submit a verdict. You earn {stake} if it is accepted.
+              Claiming makes you the only wallet that can submit a verdict. You earn {afterFee} if
+              validators accept it ({REVIEW_FEE * 100}% goes to them).
             </p>
-            <Button loading={claiming} onClick={handleClaim} className="w-full">
+            <Button loading={busy === 'claim'} onClick={handleClaim} className="w-full">
               Claim bounty
             </Button>
           </>
@@ -277,7 +292,7 @@ const BountyDetailPage = () => {
               label="Evidence"
               htmlFor="evidence"
               hint="A source URL, IPFS CID or short summary. Stored on-chain."
-              counter={`${evidenceText.length}/${EVIDENCE_MAX}`}
+              counter={`${byteLength(evidenceText)}/${EVIDENCE_MAX}`}
             >
               <input
                 id="evidence"
@@ -291,7 +306,7 @@ const BountyDetailPage = () => {
             </Field>
 
             <Button
-              loading={submittingVerdict}
+              loading={busy === 'verdict'}
               disabled={verdictChoice === null || !evidenceText.trim()}
               onClick={handleSubmitVerdict}
               className="w-full"
@@ -310,7 +325,7 @@ const BountyDetailPage = () => {
               This bounty was claimed but has no verdict. If the fact-checker has abandoned it, return the stake to
               the submitter.
             </p>
-            <Button variant="secondary" loading={resolving === 'rejected'} onClick={() => handleResolve('rejected')} className="w-full">
+            <Button variant="secondary" loading={busy === 'refund'} onClick={handleRefund} className="w-full">
               Refund submitter
             </Button>
           </>
@@ -323,20 +338,20 @@ const BountyDetailPage = () => {
       };
     }
   } else if (bounty.chainStatus === 'verdict-submitted') {
-    if (isResolver) {
+    if (isResolver && resolverCanDecide) {
       action = {
         title: 'Resolve',
         body: (
           <>
             <p className="mb-4 text-sm text-ink-2">
-              Accepting pays {stake} to the fact-checker and raises their reputation. Rejecting returns it to the
-              submitter.
+              Accepting pays {afterFee} to the fact-checker and raises their reputation. Rejecting returns it to the
+              submitter. Validators who voted the other way lose part of their stake.
             </p>
             <div className="grid grid-cols-2 gap-2">
-              <Button loading={resolving === 'accepted'} disabled={resolving !== null} onClick={() => handleResolve('accepted')}>
+              <Button loading={busy === 'accepted'} disabled={busy !== null} onClick={() => handleResolve('accepted')}>
                 Accept
               </Button>
-              <Button variant="danger" loading={resolving === 'rejected'} disabled={resolving !== null} onClick={() => handleResolve('rejected')}>
+              <Button variant="danger" loading={busy === 'rejected'} disabled={busy !== null} onClick={() => handleResolve('rejected')}>
                 Reject
               </Button>
             </div>
@@ -345,8 +360,8 @@ const BountyDetailPage = () => {
       };
     } else {
       action = {
-        title: 'Awaiting resolution',
-        body: <p className="text-sm text-ink-2">The verdict is in. The resolver will accept or reject it.</p>,
+        title: 'In review',
+        body: <p className="text-sm text-ink-2">{resolverCanDecide ? 'The resolver will make the final decision.' : 'The verdict is in and validators are reviewing it.'}</p>,
       };
     }
   }
@@ -361,17 +376,23 @@ const BountyDetailPage = () => {
       <div className="mt-8 grid gap-y-10 lg:grid-cols-[minmax(0,1fr)_320px] lg:grid-rows-[auto_1fr] lg:gap-x-14 lg:gap-y-12">
         <header className="min-w-0 lg:col-start-1">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
-            <StatusBadge status={bounty.chainStatus} resolution={bounty.resolution} />
-            <span>{bounty.category}</span>
-            <span aria-hidden="true">·</span>
-            <time dateTime={new Date(bounty.createdAt).toISOString()}>{formatDate(bounty.createdAt)}</time>
+            <StatusBadge status={bounty.chainStatus} resolution={bounty.resolution} review={bounty.review} />
+            {!bounty.textLoading && <span>{bounty.category}</span>}
+            {bounty.createdAt !== null && (
+              <>
+                <span aria-hidden="true">·</span>
+                <time dateTime={new Date(bounty.createdAt).toISOString()}>{formatDate(bounty.createdAt)}</time>
+              </>
+            )}
           </div>
 
           <h1 className="mt-4 font-serif text-3xl font-semibold leading-tight tracking-tight text-ink sm:text-4xl">
-            {bounty.claim}
+            {bounty.textLoading ? <Skeleton className="h-10 w-5/6" /> : bounty.claim}
           </h1>
 
-          {bounty.description ? (
+          {bounty.textLoading ? (
+            <p className="mt-5 text-sm text-ink-3">Loading the claim. The server can take up to a minute to wake up.</p>
+          ) : bounty.description ? (
             <p className="mt-5 whitespace-pre-line text-[1.0625rem] leading-relaxed text-ink-2">{bounty.description}</p>
           ) : (
             <p className="mt-5 text-sm italic text-ink-3">No context was saved for this bounty.</p>
@@ -379,6 +400,13 @@ const BountyDetailPage = () => {
 
           {bounty.tags.length > 0 && (
             <p className="mt-4 text-sm text-ink-3">{bounty.tags.map(t => `#${t}`).join('  ')}</p>
+          )}
+
+          {bounty.preScreen && (
+            <p className="mt-6 border-l-2 border-rule-strong pl-4 text-sm text-ink-2">
+              <span className="font-medium text-ink">AI first look: {bounty.preScreen.riskScore}/100 misinformation risk.</span>{' '}
+              {bounty.preScreen.reason} <span className="text-ink-3">Automated and not a verdict.</span>
+            </p>
           )}
         </header>
 
@@ -419,6 +447,8 @@ const BountyDetailPage = () => {
             </Section>
           )}
 
+          {bounty.submittedVerdict !== null && <ReviewPanel bounty={bounty} onChange={load} />}
+
           <Section title="Evidence log" aside={`${bounty.evidence.length} ${bounty.evidence.length === 1 ? 'entry' : 'entries'}`}>
             {bounty.evidence.length === 0 ? (
               <p className="text-sm text-ink-3">Nothing submitted yet.</p>
@@ -433,11 +463,6 @@ const BountyDetailPage = () => {
                     <p className="mt-1.5 text-sm text-ink">
                       <EvidenceText text={ev.content} />
                     </p>
-                    {ev.url && (
-                      <a href={ev.url} target="_blank" rel="noopener noreferrer" className="link mt-1 inline-block text-sm">
-                        Source
-                      </a>
-                    )}
                   </li>
                 ))}
               </ul>

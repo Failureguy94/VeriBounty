@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import { Check } from 'lucide-react';
-import { fetchUserProfile } from '../lib/blockchain';
+import { loadUserProfile } from '../lib/blockchain';
 import { formatSol } from '../lib/format';
 import type { UserProfile } from '../types';
+import BountyRow from '../components/BountyRow';
 import { Address, Button, Container, DetailList, EmptyState, PageHeader, Section, Skeleton, StatGrid } from '../components/ui';
 
 const MyProfilePage = () => {
@@ -15,24 +16,22 @@ const MyProfilePage = () => {
 
   const address = publicKey?.toBase58();
 
-  const loadProfile = () => {
+  const loadProfile = useCallback(() => {
     if (!address) return;
     setLoading(true);
     setFailed(false);
-    fetchUserProfile(address)
-      .then(setProfile)
+    loadUserProfile(address, setProfile)
       .catch(err => {
         console.error(err);
         setFailed(true);
       })
       .finally(() => setLoading(false));
-  };
+  }, [address]);
 
   useEffect(() => {
     setProfile(null);
     loadProfile();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [address]);
+  }, [loadProfile]);
 
   if (!connected || !address) {
     return (
@@ -90,6 +89,22 @@ const MyProfilePage = () => {
         />
       </div>
 
+      {profile &&
+        [
+          { title: 'Your bounties', items: profile.submitted, empty: "You haven't submitted a claim yet." },
+          { title: 'Your fact-checks', items: profile.claimed, empty: "You haven't claimed a bounty yet." },
+        ].map(({ title, items, empty }) => (
+          <Section key={title} title={title} aside={items.length} className="mt-12">
+            {items.length === 0 ? (
+              <p className="text-sm text-ink-3">{empty}</p>
+            ) : (
+              <ul className="divide-y divide-rule">
+                {items.map(b => <BountyRow key={b.id} bounty={b} />)}
+              </ul>
+            )}
+          </Section>
+        ))}
+
       <div className="mt-12 grid gap-12 md:grid-cols-2">
         <Section title="Activity">
           {!profile ? (
@@ -101,11 +116,11 @@ const MyProfilePage = () => {
           ) : (
             <DetailList
               items={[
-                { label: 'Bounties created', value: profile.bountiesSubmitted },
+                { label: 'Bounties created', value: profile.submitted.length },
                 { label: 'Total staked', value: formatSol(profile.totalStaked) },
-                { label: 'Bounties claimed', value: profile.bountiesClaimed },
+                { label: 'Bounties claimed', value: profile.claimed.length },
                 { label: 'Verdicts resolved', value: profile.verdictsResolved },
-                { label: 'Verdicts accepted', value: profile.bountiesResolved },
+                { label: 'Verdicts accepted', value: profile.verdictsAccepted },
               ]}
             />
           )}

@@ -1,8 +1,7 @@
 /**
  * anchorClient.ts
  * ───────────────
- * Real on-chain client for the VeriBounty Anchor program.
- * Replaces mockBlockchain.ts with genuine Solana transactions.
+ * On-chain client for the VeriBounty Anchor program.
  */
 
 import {
@@ -30,7 +29,7 @@ export const PROGRAM_ID = new PublicKey(
 
 export const DEVNET_ENDPOINT = import.meta.env.VITE_SOLANA_RPC_URL ?? clusterApiUrl('devnet');
 
-/** Must match `TRUSTED_RESOLVER` in programs/veri_bounty/src/lib.rs. */
+/** Decides escalated bounties. Must match `TRUSTED_RESOLVER` in programs/veri_bounty/src/lib.rs. */
 export const TRUSTED_RESOLVER = new PublicKey(
   import.meta.env.VITE_RESOLVER_PUBKEY ?? 'GFEJ3s8AmahS1SPCsrSAetSc2e8VYAGXfVTJcxF45nKE'
 );
@@ -38,6 +37,16 @@ export const TRUSTED_RESOLVER = new PublicKey(
 const SEED_BOUNTY      = Buffer.from('bounty');
 const SEED_ESCROW      = Buffer.from('escrow_vault');
 const SEED_REPUTATION  = Buffer.from('reputation');
+const SEED_VALIDATOR   = Buffer.from('validator');
+const SEED_POOL        = Buffer.from('validator_pool');
+const SEED_ROUND       = Buffer.from('round');
+const SEED_VOTE        = Buffer.from('vote');
+
+// These mirror the constants in lib.rs.
+export const MIN_VALIDATOR_STAKE_SOL = 1;
+export const VOTE_PENALTY_SOL = 0.25;
+export const VOTES_REQUIRED = 3;
+export const REVIEW_FEE = 0.05;
 
 // ─── On-chain account shape (mirrors lib.rs) ──────────────────────────────────
 
@@ -65,6 +74,37 @@ export interface OnChainBounty {
     bump: number;
     vaultBump: number;
   };
+}
+
+export interface OnChainRound {
+  bounty: PublicKey;
+  approvals: number;
+  rejections: number;
+  deadline: BN;
+  status:
+    | { voting: Record<string, never> }
+    | { awaitingAudit: Record<string, never> }
+    | { escalated: Record<string, never> }
+    | { settled: Record<string, never> };
+  accepted: boolean | null;
+  feeLamports: BN;
+  rewardPerWinner: BN;
+}
+
+export interface OnChainVote {
+  bounty: PublicKey;
+  wallet: PublicKey;
+  approve: boolean;
+}
+
+export interface OnChainValidator {
+  wallet: PublicKey;
+  stake: BN;
+  locked: BN;
+  earned: BN;
+  slashed: BN;
+  correct: BN;
+  wrong: BN;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -126,6 +166,32 @@ export function deriveReputationPda(
   );
 }
 
+const derive = (...seeds: Buffer[]) => PublicKey.findProgramAddressSync(seeds, PROGRAM_ID)[0];
+const poolPda = () => derive(SEED_POOL);
+const validatorPda = (wallet: PublicKey) => derive(SEED_VALIDATOR, wallet.toBuffer());
+const roundPda = (bounty: PublicKey) => derive(SEED_ROUND, bounty.toBuffer());
+const votePda = (bounty: PublicKey, wallet: PublicKey) => derive(SEED_VOTE, bounty.toBuffer(), wallet.toBuffer());
+
+export interface ClaimIdentity {
+  submitterWallet: string;
+  claimText: string;
+  description: string;
+  category: string;
+  tags: string[];
+  createdAt: number;
+}
+
+/**
+ * The on-chain bounty id is a hash of the claim's text, so the text shown for a
+ * bounty can always be checked against its address.
+ * Keep in sync with `claimBountyAddress` in backend/src/services/solana.ts.
+ */
+export async function claimBountyId(c: ClaimIdentity): Promise<BN> {
+  const data = JSON.stringify(['veribounty:v1', c.submitterWallet, c.claimText, c.description, c.category, c.tags, c.createdAt]);
+  const hash = await window.crypto.subtle.digest('SHA-256', Uint8Array.from(new TextEncoder().encode(data)));
+  return new BN(new Uint8Array(hash).slice(0, 8), 'le');
+}
+
 // ─── Status helpers ───────────────────────────────────────────────────────────
 
 export function statusToString(
@@ -178,24 +244,26 @@ export async function fetchBountyByPda(
   }
 }
 
-/**
- * Fetch all bounties submitted by a specific wallet.
- */
-export async function fetchBountiesBySubmitter(
-  submitter: PublicKey
-): Promise<OnChainBounty[]> {
-  const all = await fetchAllBounties();
-  return all.filter(b => b.account.submitter.equals(submitter));
+const accounts = () => getProgram(getReadonlyProvider()).account as Record<string, any>;
+
+export async function fetchAllRounds(): Promise<OnChainRound[]> {
+  return (await accounts().round.all()).map((r: { account: OnChainRound }) => r.account);
 }
 
-/**
- * Fetch all bounties claimed by a specific wallet.
- */
-export async function fetchBountiesByFactChecker(
-  factChecker: PublicKey
-): Promise<OnChainBounty[]> {
-  const all = await fetchAllBounties();
-  return all.filter(b => b.account.factChecker.equals(factChecker));
+export async function fetchRound(bounty: PublicKey): Promise<OnChainRound | null> {
+  return accounts().round.fetchNullable(roundPda(bounty));
+}
+
+/** Unsettled votes (settling closes them), for one bounty or by one validator. */
+export async function fetchVotes(by: { bounty: PublicKey } | { wallet: PublicKey }): Promise<OnChainVote[]> {
+  const memcmp = 'bounty' in by
+    ? { offset: 8, bytes: by.bounty.toBase58() }
+    : { offset: 8 + 32, bytes: by.wallet.toBase58() };
+  return (await accounts().vote.all([{ memcmp }])).map((v: { account: OnChainVote }) => v.account);
+}
+
+export async function fetchValidator(wallet: PublicKey): Promise<OnChainValidator | null> {
+  return accounts().validator.fetchNullable(validatorPda(wallet));
 }
 
 /**
@@ -237,21 +305,17 @@ export async function fetchSolBalance(wallet: PublicKey): Promise<number> {
 
 // ─── Write operations ─────────────────────────────────────────────────────────
 
-/**
- * Create a new bounty and lock SOL in escrow.
- * Returns: { txSignature, bountyPda, bountyId }
- */
+/** Create a new bounty and lock SOL in escrow. `bountyId` comes from `claimBountyId`. */
 export async function createBounty(params: {
   wallet: AnchorWallet;
+  bountyId: BN;
   stakeSOL: number;
-}): Promise<{ txSignature: string; bountyPda: PublicKey; bountyId: BN }> {
-  const { wallet, stakeSOL } = params;
+}): Promise<string> {
+  const { wallet, bountyId, stakeSOL } = params;
 
   const provider = getSigningProvider(wallet);
   const program  = getProgram(provider);
 
-  // Use a timestamp-based bounty ID to avoid collisions
-  const bountyId = new BN(Date.now());
   const stakeLamports = new BN(Math.round(stakeSOL * LAMPORTS_PER_SOL));
 
   const [bountyPda] = await deriveBountyPda(wallet.publicKey, bountyId);
@@ -268,7 +332,7 @@ export async function createBounty(params: {
     })
     .rpc();
 
-  return { txSignature, bountyPda, bountyId };
+  return txSignature;
 }
 
 /**
@@ -296,7 +360,7 @@ export async function claimBounty(params: {
 }
 
 /**
- * Submit a verdict for a claimed bounty.
+ * Submit a verdict for a claimed bounty and open its review, in one transaction.
  * `verdict` = true means "claim is TRUE/Accepted", false means "FALSE/Rejected"
  * `evidenceIpfsHash` can be an IPFS CID or any ≤128-char string.
  */
@@ -310,6 +374,11 @@ export async function submitVerdict(params: {
   const provider = getSigningProvider(wallet);
   const program  = getProgram(provider);
 
+  const openRound = await program.methods
+    .openRound()
+    .accountsPartial({ payer: wallet.publicKey, bounty: bountyPda, round: roundPda(bountyPda) })
+    .instruction();
+
   // @ts-ignore
   const txSignature = await program.methods
     .submitVerdict(verdict, evidenceIpfsHash)
@@ -317,47 +386,105 @@ export async function submitVerdict(params: {
       factChecker: wallet.publicKey,
       bounty:      bountyPda,
     })
+    .postInstructions([openRound])
     .rpc();
 
   return txSignature;
 }
 
-/**
- * Resolve a bounty (trusted resolver wallet only).
- * - `accepted`: stake paid to the fact-checker, reputation +1. Requires a verdict.
- * - `rejected`: stake refunded to the submitter. Also works on a claimed bounty
- *   whose fact-checker never submitted a verdict.
- */
-export async function resolveBounty(params: {
+/** Open the review of a verdict that was submitted without one. Anyone may do this. */
+export async function openRound(params: { wallet: AnchorWallet; bountyPda: PublicKey }): Promise<string> {
+  const { wallet, bountyPda } = params;
+  return getProgram(getSigningProvider(wallet)).methods
+    .openRound()
+    .accountsPartial({ payer: wallet.publicKey, bounty: bountyPda, round: roundPda(bountyPda) })
+    .rpc();
+}
+
+/** Vote on whether a verdict should be accepted. Locks part of the validator's stake. */
+export async function castVote(params: { wallet: AnchorWallet; bountyPda: PublicKey; approve: boolean }): Promise<string> {
+  const { wallet, bountyPda, approve } = params;
+  return getProgram(getSigningProvider(wallet)).methods
+    .castVote(approve)
+    .accountsPartial({
+      wallet:    wallet.publicKey,
+      bounty:    bountyPda,
+      round:     roundPda(bountyPda),
+      validator: validatorPda(wallet.publicKey),
+      vote:      votePda(bountyPda, wallet.publicKey),
+    })
+    .rpc();
+}
+
+/** Settle one's own vote, if the backend hasn't already done it. */
+export async function settleVote(params: { wallet: AnchorWallet; bountyPda: PublicKey }): Promise<string> {
+  const { wallet, bountyPda } = params;
+  return getProgram(getSigningProvider(wallet)).methods
+    .settleVote()
+    .accountsPartial({
+      round:     roundPda(bountyPda),
+      vote:      votePda(bountyPda, wallet.publicKey),
+      validator: validatorPda(wallet.publicKey),
+      wallet:    wallet.publicKey,
+    })
+    .rpc();
+}
+
+/** Add to (positive) or withdraw from (negative) the wallet's validator stake. */
+export async function changeValidatorStake(params: { wallet: AnchorWallet; lamports: BN }): Promise<string> {
+  const { wallet, lamports } = params;
+  const { methods } = getProgram(getSigningProvider(wallet));
+  const call = lamports.isNeg() ? methods.withdrawValidator(lamports.neg()) : methods.depositValidator(lamports);
+  return call
+    .accountsPartial({ wallet: wallet.publicKey, validator: validatorPda(wallet.publicKey), pool: poolPda() })
+    .rpc();
+}
+
+/** Decide an escalated or expired review (resolver wallet only). */
+export async function resolveEscalated(params: {
   wallet: AnchorWallet;
   bountyPda: PublicKey;
   resolution: 'accepted' | 'rejected';
 }): Promise<string> {
   const { wallet, bountyPda, resolution } = params;
-  const provider = getSigningProvider(wallet);
-  const program  = getProgram(provider);
-
   const onChain = await fetchBountyByPda(bountyPda);
   if (!onChain) throw new Error('Bounty not found on-chain');
-
   const [escrowPda]     = await deriveEscrowPda(bountyPda);
   const [reputationPda] = deriveReputationPda(onChain.account.factChecker);
 
-  // @ts-ignore
-  const txSignature = await program.methods
-    .resolveBounty(resolution === 'accepted' ? { accepted: {} } : { rejected: {} })
+  return getProgram(getSigningProvider(wallet)).methods
+    .resolveEscalated(resolution === 'accepted' ? { accepted: {} } : { rejected: {} })
+    .accountsStrict({
+      resolver: wallet.publicKey,
+      settlement: {
+        bounty:        bountyPda,
+        round:         roundPda(bountyPda),
+        escrowVault:   escrowPda,
+        pool:          poolPda(),
+        submitter:     onChain.account.submitter,
+        factChecker:   onChain.account.factChecker,
+        reputation:    reputationPda,
+        systemProgram: web3.SystemProgram.programId,
+      },
+    } as any)
+    .rpc();
+}
+
+/** Refund a claimed bounty whose fact-checker never gave a verdict (resolver wallet only). */
+export async function refundAbandoned(params: { wallet: AnchorWallet; bountyPda: PublicKey }): Promise<string> {
+  const { wallet, bountyPda } = params;
+  const onChain = await fetchBountyByPda(bountyPda);
+  if (!onChain) throw new Error('Bounty not found on-chain');
+  const [escrowPda] = await deriveEscrowPda(bountyPda);
+  return getProgram(getSigningProvider(wallet)).methods
+    .refundAbandoned()
     .accountsPartial({
-      resolver:      wallet.publicKey,
-      bounty:        bountyPda,
-      escrowVault:   escrowPda,
-      submitter:     onChain.account.submitter,
-      factChecker:   onChain.account.factChecker,
-      reputation:    reputationPda,
-      systemProgram: web3.SystemProgram.programId,
+      resolver:    wallet.publicKey,
+      bounty:      bountyPda,
+      escrowVault: escrowPda,
+      submitter:   onChain.account.submitter,
     })
     .rpc();
-
-  return txSignature;
 }
 
 /**

@@ -31,6 +31,12 @@ function stripCodeFence(raw: string): string {
     .trim();
 }
 
+/** Parse the JSON object in a model's reply, ignoring any text around it. */
+export function parseModelJson(raw: string): unknown {
+  const text = stripCodeFence(raw);
+  return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+}
+
 // ─── Main Function ────────────────────────────────────────────────────────────
 
 /**
@@ -88,7 +94,7 @@ export async function preScreenClaim(claimText: string): Promise<PreScreenResult
   let parsed: PreScreenResult;
 
   try {
-    parsed = JSON.parse(stripCodeFence(rawText)) as PreScreenResult;
+    parsed = parseModelJson(rawText) as PreScreenResult;
   } catch {
     throw new Error(
       `Failed to parse Gemini response as JSON. Raw response: ${rawText}`

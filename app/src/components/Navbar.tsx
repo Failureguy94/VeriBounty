@@ -8,6 +8,7 @@ import { useTheme } from '../lib/theme';
 const navLinks = [
   { to: '/', label: 'Bounties' },
   { to: '/submit', label: 'Submit a claim' },
+  { to: '/validators', label: 'Validators' },
   { to: '/profile', label: 'Profile' },
 ];
 

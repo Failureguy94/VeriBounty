@@ -1,41 +1,52 @@
 import { Router } from "express";
+import { PublicKey } from "@solana/web3.js";
 import { ClaimModel } from "../models/Claim";
 import { validate } from "../middleware/validate";
 import {
   bountyParamSchema,
-  createClaimBodySchema,
-  getClaimsQuerySchema
+  createClaimBodySchema
 } from "../schemas/claimSchemas";
 import { preScreenClaim } from "../services/preScreenClaim";
+import { claimBountyAddress, fetchBounty } from "../services/solana";
 import { env } from "../config/env";
 
 export const claimRouter = Router();
 
+const preScreenIfOnChain = async (bountyPDA: string, claimText: string): Promise<void> => {
+  if (!(await fetchBounty(new PublicKey(bountyPDA)))) return;
+  const preScreen = await preScreenClaim(claimText);
+  await ClaimModel.updateOne({ bountyPDA }, { $set: { preScreen } });
+};
+
 claimRouter.post("/", validate({ body: createClaimBodySchema }), async (req, res, next) => {
   try {
+    // The bounty's address is derived from this text, so nobody can attach
+    // different text to someone else's bounty.
+    if (claimBountyAddress(req.body) !== req.body.bountyPDA) {
+      res.status(400).json({ message: "Claim text does not match the bounty address" });
+      return;
+    }
+
     const existing = await ClaimModel.findOne({ bountyPDA: req.body.bountyPDA });
-    if (existing) { res.status(200).json(existing); return; }
+    const claim = existing ?? (await ClaimModel.create(req.body));
+    res.status(existing ? 200 : 201).json(claim);
 
-    const claim = await ClaimModel.create(req.body);
-    res.status(201).json(claim);
-
-    // AI pre-screening runs after responding so Gemini latency/failures never
-    // block or break claim creation. The result is stored on the claim.
-    if (env.GEMINI_API_KEY) {
-      preScreenClaim(claim.claimText)
-        .then((preScreen) => ClaimModel.updateOne({ _id: claim._id }, { $set: { preScreen } }))
-        .catch((err: Error) => console.warn("Pre-screening skipped:", err.message));
+    // The app posts a claim before its transaction, so the text can't be lost, and
+    // again after. Pre-screening runs in the background, and only for bounties that
+    // really exist, so junk posts can't use up the Gemini quota.
+    if (env.GEMINI_API_KEY && !claim.preScreen) {
+      preScreenIfOnChain(claim.bountyPDA, claim.claimText).catch((err: Error) =>
+        console.warn("Pre-screening skipped:", err.message)
+      );
     }
   } catch (error) {
     next(error);
   }
 });
 
-claimRouter.get("/", validate({ query: getClaimsQuerySchema }), async (req, res, next) => {
+claimRouter.get("/", async (_req, res, next) => {
   try {
-    const { status } = req.query as { status?: string };
-    const filter = status ? { status } : {};
-    const claims = await ClaimModel.find(filter).sort({ createdAt: -1 });
+    const claims = await ClaimModel.find().sort({ createdAt: -1 });
     res.status(200).json(claims);
   } catch (error) {
     next(error);

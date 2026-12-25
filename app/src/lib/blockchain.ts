@@ -1,437 +1,316 @@
 /**
- * blockchain.ts  –  "Phase 2" real blockchain layer
- * ───────────────────────────────────────────────────
- * Replaces mockBlockchain.ts.  All reads come from the on-chain program;
- * off-chain metadata (claim text, description, category, tags) is stored in
- * the backend MongoDB via the REST API.
+ * blockchain.ts
+ * ─────────────
+ * Combines on-chain state with the text the backend stores (claim, description,
+ * category, tags). The chain is the source of truth for everything else.
  */
 
+import { BN } from '@coral-xyz/anchor';
 import { PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js';
 import type { AnchorWallet } from '@solana/wallet-adapter-react';
 
-import {
-  fetchAllBounties,
-  fetchBountyByPda,
-  fetchBountiesBySubmitter,
-  fetchBountiesByFactChecker,
-  fetchReputation,
-  fetchSolBalance,
-  createBounty as anchorCreateBounty,
-  claimBounty as anchorClaimBounty,
-  submitVerdict as anchorSubmitVerdict,
-  resolveBounty as anchorResolveBounty,
-  cancelBounty as anchorCancelBounty,
-  statusToString,
-  resolutionToString,
-  type OnChainBounty,
-} from './anchorClient';
+import * as chain from './anchorClient';
+import type { OnChainBounty, OnChainRound } from './anchorClient';
+import type { Audit, Bounty, Evidence, PreScreen, Resolution, Review, UserProfile, ValidatorAccount } from '../types';
 
-import type { Bounty, UserProfile, ChainStatus } from '../types';
-import { chainStatusToUI } from '../types';
-
-// ─── Config ───────────────────────────────────────────────────────────────────
+// ─── Backend ──────────────────────────────────────────────────────────────────
 
 const BACKEND_URL: string = import.meta.env.VITE_BACKEND_URL ?? 'http://localhost:4000';
 const DEFAULT_PUBKEY = '11111111111111111111111111111111';
-const BACKEND_TIMEOUT_MS = 8000;
+/** The free-tier backend sleeps when idle and can take most of a minute to wake. */
+const BACKEND_TIMEOUT_MS = 60_000;
 
-/** fetch() that gives up after BACKEND_TIMEOUT_MS so a slow/dead backend can't stall the UI. */
-function fetchWithTimeout(input: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(input, { ...init, signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS) });
-}
-
-// ─── Off-chain metadata type (matches MongoDB Claim schema) ───────────────────
-
-interface BountyMeta {
-  bountyPDA:       string;
-  claimText:       string;   // what the user typed as "claim"
-  description:     string;
-  category:        string;
-  tags:            string[];
-  submitterWallet: string;
-  solAmount:       number;
-  expiresAt:       number;
-  createdAt:       number;
+interface BountyMeta extends chain.ClaimIdentity {
+  bountyPDA: string;
+  solAmount: number;
+  preScreen?: PreScreen;
 }
 
 interface BackendEvidence {
-  _id:              string;
-  bountyPDA:        string;
+  _id: string;
+  bountyPDA: string;
   factCheckerWallet: string;
-  evidenceText:     string;
-  sourceURLs:       string[];
-  ipfsHash:         string;
-  verdict:          boolean;
-  createdAt:        string;
+  evidenceText: string;
+  createdAt: string;
 }
 
-// ─── Metadata helpers ─────────────────────────────────────────────────────────
-
-async function fetchMeta(bountyPda: string): Promise<BountyMeta | null> {
-  try {
-    const res = await fetchWithTimeout(`${BACKEND_URL}/claims/${bountyPda}`);
-    if (!res.ok) return null;
-    const d = await res.json();
-    // Normalise date fields from ISO strings to timestamps
-    return {
-      ...d,
-      createdAt: d.createdAt ? new Date(d.createdAt).getTime() : Date.now(),
-      expiresAt: d.expiresAt ? new Date(d.expiresAt).getTime() : Date.now() + 30 * 24 * 60 * 60 * 1000,
-    } as BountyMeta;
-  } catch {
-    return null;
-  }
-}
-
-async function fetchAllMeta(): Promise<BountyMeta[]> {
-  try {
-    const res = await fetchWithTimeout(`${BACKEND_URL}/claims`);
-    if (!res.ok) return [];
-    const arr: BountyMeta[] = await res.json();
-    return arr.map(d => ({
-      ...d,
-      createdAt: d.createdAt ? new Date(d.createdAt).getTime() : Date.now(),
-      expiresAt: d.expiresAt ? new Date(d.expiresAt).getTime() : Date.now() + 30 * 24 * 60 * 60 * 1000,
-    }));
-  } catch {
-    return [];
-  }
-}
-
-async function saveMeta(meta: BountyMeta): Promise<boolean> {
-  try {
-    const response = await fetchWithTimeout(BACKEND_URL + '/claims', {
+async function request<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(BACKEND_URL + path, {
+    signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS),
+    ...(body !== undefined && {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(meta),
-    });
-    return response.ok;
-  } catch {
-    return false;
+      body: JSON.stringify(body),
+    }),
+  });
+  if (!res.ok) throw new Error(`Server responded ${res.status}`);
+  return res.json();
+}
+
+/** Same, but retries: saving is safe to repeat, and losing claim text is not. */
+async function requestWithRetry<T>(path: string, body?: unknown, attempts = 3): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await request<T>(path, body);
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
+    }
   }
 }
 
-async function saveEvidence(evidence: Omit<BackendEvidence, '_id' | 'createdAt'>): Promise<boolean> {
-  try {
-    const response = await fetchWithTimeout(BACKEND_URL + '/evidence', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(evidence),
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
+/** Start waking the backend early, so it is ready by the time it is needed. */
+export function wakeBackend(): void {
+  request('/health').catch(() => undefined);
 }
 
-// ─── Evidence helpers ─────────────────────────────────────────────────────────
+// ─── Adapters ─────────────────────────────────────────────────────────────────
 
-async function fetchEvidenceByPda(bountyPda: string): Promise<BackendEvidence[]> {
-  try {
-    const res = await fetchWithTimeout(`${BACKEND_URL}/evidence/${bountyPda}`);
-    if (!res.ok) return [];
-    return await res.json();
-  } catch {
-    return [];
-  }
-}
+const toSol = (lamports: BN) => lamports.toNumber() / LAMPORTS_PER_SOL;
 
-async function fetchAllEvidence(): Promise<BackendEvidence[]> {
-  try {
-    const res = await fetchWithTimeout(`${BACKEND_URL}/evidence`);
-    if (!res.ok) return [];
-    return await res.json();
-  } catch {
-    return [];
-  }
-}
+const adaptEvidence = (e: BackendEvidence): Evidence => ({
+  id: e._id,
+  submitter: e.factCheckerWallet,
+  content: e.evidenceText,
+  timestamp: new Date(e.createdAt).getTime(),
+});
 
-function adaptEvidence(be: BackendEvidence): import('../types').Evidence {
-  return {
-    id: be._id,
-    submitter: be.factCheckerWallet,
-    content: be.evidenceText,
-    url: be.sourceURLs?.[0],
-    timestamp: new Date(be.createdAt).getTime(),
-    upvotes: 0,
-  };
-}
-
-// ─── Adapter: OnChainBounty → Bounty ─────────────────────────────────────────
+const adaptReview = (round: OnChainRound): Review => ({
+  status:
+    'voting' in round.status ? 'voting'
+    : 'awaitingAudit' in round.status ? 'awaiting-audit'
+    : 'escalated' in round.status ? 'escalated'
+    : 'settled',
+  approvals: round.approvals,
+  rejections: round.rejections,
+  deadline: round.deadline.toNumber() * 1000,
+  fee: toSol(round.feeLamports),
+  rewardPerWinner: toSol(round.rewardPerWinner),
+});
 
 function adaptBounty(
-  onChain: OnChainBounty,
-  meta: BountyMeta | null,
-  evidenceItems: import('../types').Evidence[] = [],
+  { publicKey, account }: OnChainBounty,
+  round: OnChainRound | null | undefined,
+  meta: BountyMeta | null | undefined,
+  evidence: BackendEvidence[],
+  textLoading: boolean,
 ): Bounty {
-  const pda    = onChain.publicKey.toBase58();
-  const acc    = onChain.account;
-  const cs     = statusToString(acc.status) as ChainStatus;
-  const stakeLamports = acc.stakeLamports;
-
-  const stakeSOL = stakeLamports.toNumber() / LAMPORTS_PER_SOL;
-  const resolution = resolutionToString(acc.resolution);
-
-  const factCheckerAddr = acc.factChecker.toBase58();
-  const isUnclaimed     = factCheckerAddr === DEFAULT_PUBKEY;
-
-  // If there's an on-chain verdict, synthesise a minimal Verdict object
-  const verdict = acc.submittedVerdict !== null && !isUnclaimed
-    ? {
-        factChecker: factCheckerAddr,
-        result: acc.submittedVerdict ? ('true' as const) : ('false' as const),
-        explanation: acc.evidenceIpfsHash
-          ? `Evidence: ${acc.evidenceIpfsHash}`
-          : 'No explanation provided.',
-        timestamp: Date.now(),
-        confidence: 100,
-      }
-    : undefined;
-
+  const id = publicKey.toBase58();
+  const factChecker = account.factChecker.toBase58();
   return {
-    id:              pda,
-    bountyId:        acc.bountyId.toString(),
-    claim:           meta?.claimText   ?? `Bounty ${pda.slice(0, 8)}`,
-    description:     meta?.description ?? '',
-    stakeAmount:     stakeSOL,
-    stakeLamports:   stakeLamports.toString(),
-    status:          chainStatusToUI(cs),
-    chainStatus:     cs,
-    submitter:       acc.submitter.toBase58(),
-    factChecker:     isUnclaimed ? '' : factCheckerAddr,
-    submittedVerdict: acc.submittedVerdict,
-    evidenceIpfsHash: acc.evidenceIpfsHash,
-    resolution,
-    createdAt:       meta?.createdAt   ?? Date.now(),
-    expiresAt:       meta?.expiresAt   ?? Date.now() + 30 * 24 * 60 * 60 * 1000,
-    category:        meta?.category    ?? 'Other',
-    tags:            meta?.tags        ?? [],
-    evidence:        evidenceItems,
-    verdict,
-    totalSubmissions: evidenceItems.length,
+    id,
+    claim: meta?.claimText ?? `Bounty ${id.slice(0, 8)}`,
+    description: meta?.description ?? '',
+    textLoading,
+    stakeAmount: toSol(account.stakeLamports),
+    chainStatus: chain.statusToString(account.status),
+    submitter: account.submitter.toBase58(),
+    factChecker: factChecker === DEFAULT_PUBKEY ? '' : factChecker,
+    submittedVerdict: account.submittedVerdict,
+    evidenceIpfsHash: account.evidenceIpfsHash,
+    resolution: chain.resolutionToString(account.resolution),
+    createdAt: meta ? new Date(meta.createdAt).getTime() : null,
+    category: meta?.category ?? 'Other',
+    tags: meta?.tags ?? [],
+    evidence: evidence.map(adaptEvidence),
+    review: round ? adaptReview(round) : null,
+    preScreen: meta?.preScreen ?? null,
   };
 }
 
-// ─── Public API ───────────────────────────────────────────────────────────────
+/** What a settled bounty actually paid out, after the review fee. */
+export const payoutOf = (b: Bounty) => b.stakeAmount - (b.review?.fee ?? 0);
 
-/** Fetch ALL on-chain bounties, enriched with off-chain metadata & evidence. */
-export async function fetchBounties(): Promise<Bounty[]> {
-  const [chainBounties, allMeta, allEvidence] = await Promise.all([
-    fetchAllBounties(),
-    fetchAllMeta(),
-    fetchAllEvidence(),
+// ─── Reads ────────────────────────────────────────────────────────────────────
+
+/**
+ * Load all bounties. `onData` runs as soon as the chain answers, and again once
+ * the backend has supplied the text. Rejects only if the chain can't be read.
+ */
+export async function loadBounties(onData: (bounties: Bounty[]) => void): Promise<void> {
+  const text = Promise.all([
+    requestWithRetry<BountyMeta[]>('/claims', undefined, 2).catch(() => []),
+    request<BackendEvidence[]>('/evidence').catch(() => []),
   ]);
+  const [bounties, rounds] = await Promise.all([chain.fetchAllBounties(), chain.fetchAllRounds()]);
+  const roundOf = new Map(rounds.map(r => [r.bounty.toBase58(), r]));
 
-  const metaMap = new Map<string, BountyMeta>(
-    allMeta.map(m => [m.bountyPDA, m])
+  onData(bounties.map(b => adaptBounty(b, roundOf.get(b.publicKey.toBase58()), null, [], true)));
+
+  const [metas, evidence] = await text;
+  const metaOf = new Map(metas.map(m => [m.bountyPDA, m]));
+  onData(
+    bounties.map(b => {
+      const id = b.publicKey.toBase58();
+      return adaptBounty(b, roundOf.get(id), metaOf.get(id), evidence.filter(e => e.bountyPDA === id), false);
+    }),
   );
-
-  // Group evidence by bountyPDA
-  const evidenceMap = new Map<string, import('../types').Evidence[]>();
-  for (const be of allEvidence) {
-    const key = be.bountyPDA;
-    if (!evidenceMap.has(key)) evidenceMap.set(key, []);
-    evidenceMap.get(key)!.push(adaptEvidence(be));
-  }
-
-  return chainBounties.map(b => {
-    const pda = b.publicKey.toBase58();
-    return adaptBounty(
-      b,
-      metaMap.get(pda) ?? null,
-      evidenceMap.get(pda) ?? [],
-    );
-  });
 }
 
-/** Fetch a single bounty by its PDA (base58). */
-export async function fetchBountyById(id: string): Promise<Bounty | null> {
+/** Load one bounty, in the same two steps. `onData(null)` means it doesn't exist. */
+export async function loadBounty(id: string, onData: (bounty: Bounty | null) => void): Promise<void> {
   let pda: PublicKey;
   try {
     pda = new PublicKey(id);
   } catch {
-    return null;
+    onData(null);
+    return;
   }
 
-  const [onChain, meta, backendEvidence] = await Promise.all([
-    fetchBountyByPda(pda),
-    fetchMeta(id),
-    fetchEvidenceByPda(id),
+  const text = Promise.all([
+    request<BountyMeta>(`/claims/${id}`).catch(() => null),
+    request<BackendEvidence[]>(`/evidence/${id}`).catch(() => []),
   ]);
-
-  if (!onChain) return null;
-  return adaptBounty(onChain, meta, backendEvidence.map(adaptEvidence));
+  const [bounty, round] = await Promise.all([chain.fetchBountyByPda(pda), chain.fetchRound(pda)]);
+  if (!bounty) {
+    onData(null);
+    return;
+  }
+  onData(adaptBounty(bounty, round, null, [], true));
+  const [meta, evidence] = await text;
+  onData(adaptBounty(bounty, round, meta, evidence, false));
 }
 
-/** Fetch on-chain profile data for a connected wallet. */
-export async function fetchUserProfile(
-  walletAddress: string
-): Promise<UserProfile> {
-  const pubkey = new PublicKey(walletAddress);
+export const fetchAudit = (id: string): Promise<Audit | null> => request<Audit | null>(`/audit/${id}`).catch(() => null);
 
-  const [submitted, claimed, repScore, solBalance] = await Promise.all([
-    fetchBountiesBySubmitter(pubkey),
-    fetchBountiesByFactChecker(pubkey),
-    fetchReputation(pubkey),
-    fetchSolBalance(pubkey),
-  ]);
+/** Ask the backend to audit a finished vote, or to settle votes. Harmless to repeat. */
+export function requestAudit(id: string): void {
+  request(`/audit/${id}`, {}).catch(() => undefined);
+}
 
-  const totalStaked = submitted.reduce((acc, b) => {
-    const lamps = b.account.stakeLamports;
-    return acc + lamps.toNumber() / LAMPORTS_PER_SOL;
-  }, 0);
+export async function fetchReviewStatus(id: string): Promise<Review | null> {
+  const round = await chain.fetchRound(new PublicKey(id));
+  return round && adaptReview(round);
+}
 
-  const resolved = claimed.filter(
-    b => 'resolved' in b.account.status
-  );
-  // Bounties where this wallet was the fact-checker and the resolver accepted the verdict
-  const accepted = resolved.filter(
-    b => b.account.resolution !== null && 'accepted' in b.account.resolution
-  );
+/** Bounty id → vote, for this wallet's votes that haven't been settled yet. */
+export async function fetchMyVotes(wallet: PublicKey): Promise<Map<string, boolean>> {
+  return new Map((await chain.fetchVotes({ wallet })).map(v => [v.bounty.toBase58(), v.approve]));
+}
 
-  const successRate = resolved.length > 0
-    ? Math.round((accepted.length / resolved.length) * 100)
-    : 0;
-
-  const totalEarned = accepted.reduce(
-    (acc, b) => acc + b.account.stakeLamports.toNumber() / LAMPORTS_PER_SOL,
-    0,
-  );
-
-  // Dynamic badges based on on-chain activity
-  // Milestones derived from on-chain activity
-  const badges = [
-    { id: 'first-submit', name: 'First bounty', description: 'Created a bounty on-chain', earned: submitted.length >= 1 },
-    { id: 'first-claim',  name: 'First claim',  description: 'Claimed a bounty as a fact-checker', earned: claimed.length >= 1 },
-    { id: 'staker',       name: '1 SOL staked', description: 'Staked at least 1 SOL across bounties', earned: totalStaked >= 1 },
-    { id: 'rep5',         name: 'Trusted fact-checker', description: 'Reached a reputation score of 5', earned: repScore >= 5 },
-  ];
-
+export async function fetchValidatorAccount(wallet: PublicKey): Promise<ValidatorAccount | null> {
+  const v = await chain.fetchValidator(wallet);
+  if (!v) return null;
   return {
-    walletAddress,
-    reputationScore:    repScore,
-    bountiesSubmitted:  submitted.length,
-    bountiesClaimed:    claimed.length,
-    verdictsResolved:   resolved.length,
-    bountiesResolved:   accepted.length,
-    totalStaked:        parseFloat(totalStaked.toFixed(4)),
-    totalEarned:        parseFloat(totalEarned.toFixed(4)),
-    successRate,
-    solBalance:         parseFloat(solBalance.toFixed(4)),
-    badges,
+    stake: toSol(v.stake),
+    locked: toSol(v.locked),
+    available: toSol(v.stake.sub(v.locked)),
+    earned: toSol(v.earned),
+    slashed: toSol(v.slashed),
+    correct: v.correct.toNumber(),
+    wrong: v.wrong.toNumber(),
   };
 }
 
-// ─── Write operations ─────────────────────────────────────────────────────────
+/** Load a wallet's profile. Like `loadBounties`, `onData` runs twice. */
+export async function loadUserProfile(walletAddress: string, onData: (profile: UserProfile) => void): Promise<void> {
+  const wallet = new PublicKey(walletAddress);
+  const [reputationScore, solBalance] = await Promise.all([chain.fetchReputation(wallet), chain.fetchSolBalance(wallet)]);
+
+  await loadBounties(all => {
+    const newestFirst = (a: Bounty, b: Bounty) => (b.createdAt ?? 0) - (a.createdAt ?? 0);
+    const submitted = all.filter(b => b.submitter === walletAddress).sort(newestFirst);
+    const claimed = all.filter(b => b.factChecker === walletAddress).sort(newestFirst);
+    const resolved = claimed.filter(b => b.chainStatus === 'resolved');
+    const accepted = resolved.filter(b => b.resolution === 'accepted');
+    const totalStaked = submitted.reduce((sum, b) => sum + b.stakeAmount, 0);
+
+    onData({
+      reputationScore,
+      solBalance,
+      submitted,
+      claimed,
+      verdictsResolved: resolved.length,
+      verdictsAccepted: accepted.length,
+      totalStaked,
+      totalEarned: accepted.reduce((sum, b) => sum + payoutOf(b), 0),
+      successRate: resolved.length > 0 ? Math.round((accepted.length / resolved.length) * 100) : 0,
+      badges: [
+        { id: 'first-submit', name: 'First bounty', description: 'Created a bounty on-chain', earned: submitted.length >= 1 },
+        { id: 'first-claim', name: 'First claim', description: 'Claimed a bounty as a fact-checker', earned: claimed.length >= 1 },
+        { id: 'staker', name: '1 SOL staked', description: 'Staked at least 1 SOL across bounties', earned: totalStaked >= 1 },
+        { id: 'rep5', name: 'Trusted fact-checker', description: 'Reached a reputation score of 5', earned: reputationScore >= 5 },
+      ],
+    });
+  });
+}
+
+// ─── Writes ───────────────────────────────────────────────────────────────────
 
 /**
- * Submit a new claim bounty.
- * 1. Sends `create_bounty` tx → locks real SOL in escrow PDA.
- * 2. Stores off-chain metadata (claim text, description, tags…) in backend.
+ * Submit a new claim bounty. The text is saved first: if that fails nothing has
+ * been signed or staked, and the text can never be lost after the fact.
  */
 export async function submitClaim(params: {
   wallet: AnchorWallet;
   claim: string;
   description: string;
-  stakeAmount: number;  // SOL
+  stakeAmount: number; // SOL
   category: string;
   tags: string[];
-}): Promise<{ txSignature: string; bountyId: string; bountyPda: string; metadataSaved: boolean }> {
-  const { wallet, claim, description, stakeAmount, category, tags } = params;
+  onSaved: () => void;
+}): Promise<{ txSignature: string; bountyPda: string }> {
+  const { wallet, claim, description, stakeAmount, category, tags, onSaved } = params;
 
-  // 1. On-chain: create the bounty & lock SOL
-  const { txSignature, bountyPda, bountyId } = await anchorCreateBounty({
-    wallet,
-    stakeSOL: stakeAmount,
-  });
-
-  const pdaStr = bountyPda.toBase58();
-
-  // 2. Off-chain: save metadata to backend
-  const now = Date.now();
-  const metadataSaved = await saveMeta({
-    bountyPDA:       pdaStr,
-    claimText:       claim,
+  const identity: chain.ClaimIdentity = {
+    submitterWallet: wallet.publicKey.toBase58(),
+    claimText: claim,
     description,
     category,
     tags,
-    submitterWallet: wallet.publicKey.toBase58(),
-    solAmount:       stakeAmount,
-    createdAt:       now,
-    expiresAt:       now + 30 * 24 * 60 * 60 * 1000, // 30 days
-  });
-
-  return {
-    txSignature,
-    bountyId: bountyId.toString(),
-    bountyPda: pdaStr,
-    metadataSaved,
+    createdAt: Date.now(),
   };
+  const bountyId = await chain.claimBountyId(identity);
+  const [pda] = await chain.deriveBountyPda(wallet.publicKey, bountyId);
+  const meta: BountyMeta = { ...identity, bountyPDA: pda.toBase58(), solAmount: stakeAmount };
+
+  try {
+    await requestWithRetry('/claims', meta);
+  } catch {
+    throw new Error("Couldn't save your claim to the server, so nothing was staked. Please try again.");
+  }
+  onSaved();
+
+  const txSignature = await chain.createBounty({ wallet, bountyId, stakeSOL: stakeAmount });
+  // Now that the bounty exists, this starts the AI pre-screen.
+  request('/claims', meta).catch(() => undefined);
+
+  return { txSignature, bountyPda: meta.bountyPDA };
 }
 
-/**
- * Claim an open bounty as a fact-checker.
- * Sends `claim_bounty` tx — no SOL movement, just updates on-chain state.
- */
-export async function claimBounty(params: {
+interface Action {
   wallet: AnchorWallet;
   bountyPda: string;
-}): Promise<string> {
-  return anchorClaimBounty({
-    wallet: params.wallet,
-    bountyPda: new PublicKey(params.bountyPda),
-  });
 }
 
-/**
- * Submit a fact-checker verdict.
- * Sends `submit_verdict` tx — stores verdict & IPFS hash on-chain.
- */
-export async function submitVerdict(params: {
-  wallet: AnchorWallet;
-  bountyPda: string;
-  verdict: boolean;         // true = claim is TRUE
-  evidenceIpfsHash: string; // IPFS CID or short description (≤128 chars)
-}): Promise<{ txSignature: string; evidenceSaved: boolean }> {
-  const txSignature = await anchorSubmitVerdict({
-    wallet: params.wallet,
-    bountyPda: new PublicKey(params.bountyPda),
-    verdict: params.verdict,
-    evidenceIpfsHash: params.evidenceIpfsHash,
-  });
+const onChain = ({ wallet, bountyPda }: Action) => ({ wallet, bountyPda: new PublicKey(bountyPda) });
 
-  const evidenceSaved = await saveEvidence({
-    bountyPDA: params.bountyPda,
-    factCheckerWallet: params.wallet.publicKey.toBase58(),
-    evidenceText: params.evidenceIpfsHash,
-    sourceURLs: [],
-    ipfsHash: params.evidenceIpfsHash,
-    verdict: params.verdict,
-  });
+export const claimBounty = (a: Action) => chain.claimBounty(onChain(a));
+export const cancelBounty = (a: Action) => chain.cancelBounty(onChain(a));
+export const openReview = (a: Action) => chain.openRound(onChain(a));
+export const refundAbandoned = (a: Action) => chain.refundAbandoned(onChain(a));
+export const settleVote = (a: Action) => chain.settleVote(onChain(a));
 
-  return { txSignature, evidenceSaved };
+/** Submit a verdict and open its review. Evidence is any text up to 128 bytes. */
+export async function submitVerdict(a: Action & { verdict: boolean; evidence: string }): Promise<string> {
+  const tx = await chain.submitVerdict({ ...onChain(a), verdict: a.verdict, evidenceIpfsHash: a.evidence });
+  // The backend copies the evidence from the chain; it is only a convenience log.
+  requestWithRetry('/evidence', { bountyPDA: a.bountyPda }).catch(() => undefined);
+  return tx;
 }
 
-/** Resolve a bounty (trusted resolver wallet only). See anchorClient.resolveBounty. */
-export async function resolveBounty(params: {
-  wallet: AnchorWallet;
-  bountyPda: string;
-  resolution: 'accepted' | 'rejected';
-}): Promise<string> {
-  return anchorResolveBounty({
-    wallet: params.wallet,
-    bountyPda: new PublicKey(params.bountyPda),
-    resolution: params.resolution,
-  });
+export async function castVote(a: Action & { approve: boolean }): Promise<string> {
+  const tx = await chain.castVote({ ...onChain(a), approve: a.approve });
+  requestAudit(a.bountyPda); // does nothing unless this was the last vote
+  return tx;
 }
 
-/** Cancel an open bounty as its submitter (full refund, account closed). */
-export async function cancelBounty(params: {
-  wallet: AnchorWallet;
-  bountyPda: string;
-}): Promise<string> {
-  return anchorCancelBounty({
-    wallet: params.wallet,
-    bountyPda: new PublicKey(params.bountyPda),
-  });
+export async function resolveEscalated(a: Action & { resolution: Resolution }): Promise<string> {
+  const tx = await chain.resolveEscalated({ ...onChain(a), resolution: a.resolution });
+  requestAudit(a.bountyPda); // settles the validators' votes
+  return tx;
 }
+
+/** Positive amounts deposit, negative amounts withdraw. */
+export const changeValidatorStake = (wallet: AnchorWallet, sol: number) =>
+  chain.changeValidatorStake({ wallet, lamports: new BN(Math.round(sol * LAMPORTS_PER_SOL)) });

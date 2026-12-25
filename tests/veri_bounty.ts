@@ -3,9 +3,7 @@ import { Program } from "@coral-xyz/anchor";
 import { VeriBounty } from "../target/types/veri_bounty";
 import { PublicKey, Keypair, LAMPORTS_PER_SOL, SystemProgram } from "@solana/web3.js";
 import { expect } from "chai";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
+import { expectError, setup } from "./helpers";
 
 describe("veri_bounty", () => {
   // Configure the client to use the local cluster.
@@ -14,13 +12,7 @@ describe("veri_bounty", () => {
 
   const program = anchor.workspace.VeriBounty as Program<VeriBounty>;
 
-  // Load the resolver keypair. It must match TRUSTED_RESOLVER in lib.rs and is
-  // deliberately kept OUTSIDE the repo — never commit it.
-  const resolverKeypairPath =
-    process.env.RESOLVER_KEYPAIR ??
-    path.join(os.homedir(), ".config", "solana", "veribounty-resolver.json");
-  const resolverKeypairRaw = JSON.parse(fs.readFileSync(resolverKeypairPath, "utf-8"));
-  const resolver = Keypair.fromSecretKey(Uint8Array.from(resolverKeypairRaw));
+  const t = setup();
 
   // Keypairs for testing
   const submitter = Keypair.generate();
@@ -30,7 +22,6 @@ describe("veri_bounty", () => {
   // PDA seeds constant
   const SEED_BOUNTY = Buffer.from("bounty");
   const SEED_ESCROW_VAULT = Buffer.from("escrow_vault");
-  const SEED_REPUTATION = Buffer.from("reputation");
 
   before(async () => {
     // Airdrop SOL to test accounts
@@ -39,9 +30,6 @@ describe("veri_bounty", () => {
 
     const signature2 = await provider.connection.requestAirdrop(factChecker.publicKey, 5 * LAMPORTS_PER_SOL);
     await provider.connection.confirmTransaction(signature2, "confirmed");
-
-    const signature3 = await provider.connection.requestAirdrop(resolver.publicKey, 5 * LAMPORTS_PER_SOL);
-    await provider.connection.confirmTransaction(signature3, "confirmed");
 
     const signature4 = await provider.connection.requestAirdrop(unauthorizedUser.publicKey, 5 * LAMPORTS_PER_SOL);
     await provider.connection.confirmTransaction(signature4, "confirmed");
@@ -62,13 +50,6 @@ describe("veri_bounty", () => {
     );
   };
 
-  const getReputationPda = (factCheckerPubkey: PublicKey) => {
-    return PublicKey.findProgramAddressSync(
-      [SEED_REPUTATION, factCheckerPubkey.toBuffer()],
-      program.programId
-    );
-  };
-
   it("Should create a bounty successfully", async () => {
     const bountyId = new anchor.BN(Date.now());
     const stakeAmount = new anchor.BN(1 * LAMPORTS_PER_SOL); // 1 SOL
@@ -78,7 +59,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .createBounty(bountyId, stakeAmount)
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -112,7 +93,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .createBounty(bountyId, stakeAmount)
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -124,7 +105,7 @@ describe("veri_bounty", () => {
     try {
       await program.methods
         .claimBounty()
-        .accounts({
+        .accountsPartial({
           factChecker: submitter.publicKey,
           bounty: bountyPda,
         })
@@ -145,7 +126,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .createBounty(bountyId, stakeAmount)
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -156,7 +137,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .claimBounty()
-      .accounts({
+      .accountsPartial({
         factChecker: factChecker.publicKey,
         bounty: bountyPda,
       })
@@ -177,7 +158,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .createBounty(bountyId, stakeAmount)
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -188,7 +169,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .claimBounty()
-      .accounts({
+      .accountsPartial({
         factChecker: factChecker.publicKey,
         bounty: bountyPda,
       })
@@ -198,7 +179,7 @@ describe("veri_bounty", () => {
     try {
       await program.methods
         .submitVerdict(true, "ipfs://evidencehash")
-        .accounts({
+        .accountsPartial({
           factChecker: unauthorizedUser.publicKey,
           bounty: bountyPda,
         })
@@ -219,7 +200,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .createBounty(bountyId, stakeAmount)
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -230,7 +211,7 @@ describe("veri_bounty", () => {
 
     await program.methods
       .claimBounty()
-      .accounts({
+      .accountsPartial({
         factChecker: factChecker.publicKey,
         bounty: bountyPda,
       })
@@ -240,7 +221,7 @@ describe("veri_bounty", () => {
     const evidenceHash = "ipfs://QmSomeEvidenceHashHashHash1234567890";
     await program.methods
       .submitVerdict(true, evidenceHash)
-      .accounts({
+      .accountsPartial({
         factChecker: factChecker.publicKey,
         bounty: bountyPda,
       })
@@ -253,212 +234,6 @@ describe("veri_bounty", () => {
     expect(JSON.stringify(bountyAccount.status)).to.contain("verdictSubmitted");
   });
 
-  it("Should fail if a non-resolver tries to resolve the bounty", async () => {
-    const bountyId = new anchor.BN(Date.now() + 5);
-    const stakeAmount = new anchor.BN(1 * LAMPORTS_PER_SOL);
-
-    const [bountyPda] = getBountyPda(submitter.publicKey, bountyId);
-    const [escrowVaultPda] = getEscrowVaultPda(bountyPda);
-
-    await program.methods
-      .createBounty(bountyId, stakeAmount)
-      .accounts({
-        submitter: submitter.publicKey,
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([submitter])
-      .rpc();
-
-    await program.methods
-      .claimBounty()
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    await program.methods
-      .submitVerdict(true, "ipfs://evidencehash")
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    const [reputationPda] = getReputationPda(factChecker.publicKey);
-
-    try {
-      await program.methods
-        .resolveBounty({ accepted: {} })
-        .accountsPartial({
-          resolver: unauthorizedUser.publicKey,
-          bounty: bountyPda,
-          escrowVault: escrowVaultPda,
-          submitter: submitter.publicKey,
-          factChecker: factChecker.publicKey,
-          reputation: reputationPda,
-          systemProgram: SystemProgram.programId,
-        })
-        .signers([unauthorizedUser])
-        .rpc();
-      expect.fail("Should have failed with UnauthorizedResolver or address constraint");
-    } catch (err: any) {
-      expect(err.message).to.satisfy((msg: string) => 
-        msg.includes("An address constraint was violated") || 
-        msg.includes("UnauthorizedResolver")
-      );
-    }
-  });
-
-  it("Should resolve bounty as Accepted successfully (payout to fact-checker & increment reputation)", async () => {
-    const bountyId = new anchor.BN(Date.now() + 6);
-    const stakeAmount = new anchor.BN(1 * LAMPORTS_PER_SOL);
-
-    const [bountyPda] = getBountyPda(submitter.publicKey, bountyId);
-    const [escrowVaultPda] = getEscrowVaultPda(bountyPda);
-
-    await program.methods
-      .createBounty(bountyId, stakeAmount)
-      .accounts({
-        submitter: submitter.publicKey,
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([submitter])
-      .rpc();
-
-    await program.methods
-      .claimBounty()
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    await program.methods
-      .submitVerdict(true, "ipfs://evidencehash")
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    const [reputationPda] = getReputationPda(factChecker.publicKey);
-
-    const initialFactCheckerBalance = await provider.connection.getBalance(factChecker.publicKey);
-
-    // Resolve as Accepted
-    await program.methods
-      .resolveBounty({ accepted: {} })
-      .accountsPartial({
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        submitter: submitter.publicKey,
-        factChecker: factChecker.publicKey,
-        reputation: reputationPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([resolver])
-      .rpc();
-
-    // Verify status and resolution
-    const bountyAccount = await program.account.bounty.fetch(bountyPda);
-    expect(JSON.stringify(bountyAccount.status)).to.contain("resolved");
-    expect(JSON.stringify(bountyAccount.resolution)).to.contain("accepted");
-
-    // Verify vault balance is now 0
-    const vaultBalance = await provider.connection.getBalance(escrowVaultPda);
-    expect(vaultBalance).to.equal(0);
-
-    // Verify fact-checker received the payout
-    const finalFactCheckerBalance = await provider.connection.getBalance(factChecker.publicKey);
-    expect(finalFactCheckerBalance).to.be.greaterThan(initialFactCheckerBalance);
-
-    // Verify reputation account score. UserReputation isn't in the Anchor 0.30 IDL
-    // (no instruction takes it as a typed account), so decode it by hand:
-    // discriminator (8) | wallet (32) | score u64 LE (8) | bump (1)
-    const repInfo = await provider.connection.getAccountInfo(reputationPda);
-    expect(repInfo).to.not.be.null;
-    expect(repInfo!.owner.toBase58()).to.equal(program.programId.toBase58());
-    expect(new PublicKey(repInfo!.data.subarray(8, 40)).toBase58()).to.equal(factChecker.publicKey.toBase58());
-    expect(Number(repInfo!.data.readBigUInt64LE(40))).to.equal(1);
-  });
-
-  it("Should resolve bounty as Rejected successfully (payout back to submitter)", async () => {
-    const bountyId = new anchor.BN(Date.now() + 7);
-    const stakeAmount = new anchor.BN(1.5 * LAMPORTS_PER_SOL);
-
-    const [bountyPda] = getBountyPda(submitter.publicKey, bountyId);
-    const [escrowVaultPda] = getEscrowVaultPda(bountyPda);
-
-    await program.methods
-      .createBounty(bountyId, stakeAmount)
-      .accounts({
-        submitter: submitter.publicKey,
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([submitter])
-      .rpc();
-
-    await program.methods
-      .claimBounty()
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    await program.methods
-      .submitVerdict(false, "ipfs://evidencehash")
-      .accounts({
-        factChecker: factChecker.publicKey,
-        bounty: bountyPda,
-      })
-      .signers([factChecker])
-      .rpc();
-
-    const [reputationPda] = getReputationPda(factChecker.publicKey);
-
-    const initialSubmitterBalance = await provider.connection.getBalance(submitter.publicKey);
-
-    // Resolve as Rejected
-    await program.methods
-      .resolveBounty({ rejected: {} })
-      .accountsPartial({
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        submitter: submitter.publicKey,
-        factChecker: factChecker.publicKey,
-        reputation: reputationPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([resolver])
-      .rpc();
-
-    // Verify status and resolution
-    const bountyAccount = await program.account.bounty.fetch(bountyPda);
-    expect(JSON.stringify(bountyAccount.status)).to.contain("resolved");
-    expect(JSON.stringify(bountyAccount.resolution)).to.contain("rejected");
-
-    // Verify vault balance is now 0
-    const vaultBalance = await provider.connection.getBalance(escrowVaultPda);
-    expect(vaultBalance).to.equal(0);
-
-    // Verify submitter received their SOL back
-    const finalSubmitterBalance = await provider.connection.getBalance(submitter.publicKey);
-    expect(finalSubmitterBalance).to.be.greaterThan(initialSubmitterBalance);
-  });
-
   // ─── Cancel / refund paths ──────────────────────────────────────────────────
 
   let nextId = Date.now() + 100;
@@ -468,7 +243,7 @@ describe("veri_bounty", () => {
     const [escrowVaultPda] = getEscrowVaultPda(bountyPda);
     await program.methods
       .createBounty(bountyId, new anchor.BN(lamports))
-      .accounts({
+      .accountsPartial({
         submitter: submitter.publicKey,
         bounty: bountyPda,
         escrowVault: escrowVaultPda,
@@ -482,7 +257,7 @@ describe("veri_bounty", () => {
   const claim = (bountyPda: PublicKey) =>
     program.methods
       .claimBounty()
-      .accounts({ factChecker: factChecker.publicKey, bounty: bountyPda })
+      .accountsPartial({ factChecker: factChecker.publicKey, bounty: bountyPda })
       .signers([factChecker])
       .rpc();
 
@@ -546,24 +321,14 @@ describe("veri_bounty", () => {
     }
   });
 
-  it("Should let the resolver refund an abandoned claimed bounty", async () => {
+  it("Should let only the resolver refund an abandoned claimed bounty", async () => {
     const { bountyPda, escrowVaultPda } = await createOpenBounty();
+    await expectError(t.refundAbandoned(bountyPda), "BountyNotClaimed");
     await claim(bountyPda);
-    const [reputationPda] = getReputationPda(factChecker.publicKey);
-    const before = await provider.connection.getBalance(submitter.publicKey);
+    await expectError(t.refundAbandoned(bountyPda, unauthorizedUser), "UnauthorizedResolver");
 
-    await program.methods
-      .resolveBounty({ rejected: {} })
-      .accountsPartial({
-        bounty: bountyPda,
-        escrowVault: escrowVaultPda,
-        submitter: submitter.publicKey,
-        factChecker: factChecker.publicKey,
-        reputation: reputationPda,
-        systemProgram: SystemProgram.programId,
-      })
-      .signers([resolver])
-      .rpc();
+    const before = await provider.connection.getBalance(submitter.publicKey);
+    await t.refundAbandoned(bountyPda);
 
     const bountyAccount = await program.account.bounty.fetch(bountyPda);
     expect(JSON.stringify(bountyAccount.status)).to.contain("resolved");
@@ -573,26 +338,10 @@ describe("veri_bounty", () => {
     expect(after - before).to.be.greaterThan(1 * LAMPORTS_PER_SOL - 1);
   });
 
-  it("Should not allow accepting a claimed bounty without a verdict", async () => {
-    const { bountyPda, escrowVaultPda } = await createOpenBounty();
+  it("Should not let the resolver refund a bounty that already has a verdict", async () => {
+    const { bountyPda } = await createOpenBounty();
     await claim(bountyPda);
-    const [reputationPda] = getReputationPda(factChecker.publicKey);
-    try {
-      await program.methods
-        .resolveBounty({ accepted: {} })
-        .accountsPartial({
-          bounty: bountyPda,
-          escrowVault: escrowVaultPda,
-          submitter: submitter.publicKey,
-          factChecker: factChecker.publicKey,
-          reputation: reputationPda,
-          systemProgram: SystemProgram.programId,
-        })
-        .signers([resolver])
-        .rpc();
-      expect.fail("Should have failed with CannotAcceptWithoutVerdict");
-    } catch (err: any) {
-      expect(err.message).to.contain("CannotAcceptWithoutVerdict");
-    }
+    await t.submitForReview(bountyPda, factChecker);
+    await expectError(t.refundAbandoned(bountyPda), "BountyNotClaimed");
   });
 });

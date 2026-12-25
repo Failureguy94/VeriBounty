@@ -3,9 +3,18 @@
 # Run from the repo root: bash deploy.sh
 #
 # Builds the program, upgrades it in place on devnet (same program ID), and
-# copies the fresh IDL into the frontend.
+# copies the fresh IDL into the frontend and backend.
 
 set -euo pipefail
+
+# Solana only accepts SBPF v3 programs, which needs Solana CLI 4.3+ and the
+# separate `cargo-build-sbf` crate. Use a side-by-side install if there is one.
+SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.local/share/solana/install/releases/4.5.2/solana-release/bin}"
+[ -d "$SOLANA_TOOLS" ] && export PATH="$SOLANA_TOOLS:$PATH"
+if ! cargo-build-sbf --help 2>&1 | grep -q 'v3'; then
+  echo "❌ cargo-build-sbf is too old to build SBPF v3. See \"Test and deploy\" in README.md."
+  exit 1
+fi
 
 PROGRAM_ID="36aWnuK3fcbHBXhuSDZcEwgnZhgcQKdB9Drgkj8twUMW"
 KEYPAIR="$HOME/.config/solana/id.json"
@@ -29,7 +38,11 @@ echo "💰 Balance: $(solana balance)"
 # 2. Always rebuild so the deployed binary matches the source
 echo ""
 echo "🔨 Building program..."
-anchor build --no-idl
+cargo-build-sbf --manifest-path programs/veri_bounty/Cargo.toml --arch v3 --sbf-out-dir target/deploy
+if ! readelf -h "$SO" | grep -q 'Flags:.*0x3'; then
+  echo "❌ $SO is not SBPF v3; the network would reject it after a full upload."
+  exit 1
+fi
 # Anchor 0.30.1 builds the IDL with the default `nightly`, whose proc_macro no
 # longer has `SourceFile`. Use the repo's pinned toolchain with nightly features.
 echo "📄 Building IDL..."
@@ -69,11 +82,32 @@ fi
 # 5. Deploy / upgrade
 echo ""
 echo "🚀 Deploying to Devnet..."
-solana program deploy --program-id "$PROGRAM_KEYPAIR" "$SO"
+# Upload to a buffer whose key we keep, so running the script again after an
+# interruption resumes the upload instead of stranding the buffer's rent.
+BUFFER_KEYPAIR="target/deploy/upload-buffer-keypair.json"
+[ -f "$BUFFER_KEYPAIR" ] || solana-keygen new --no-bip39-passphrase --silent -o "$BUFFER_KEYPAIR" > /dev/null
+solana program deploy --buffer "$BUFFER_KEYPAIR" --program-id "$PROGRAM_KEYPAIR" \
+  --with-compute-unit-price 10000 --max-sign-attempts 20 "$SO"
+rm -f "$BUFFER_KEYPAIR"
 
-# 6. Ship the IDL to the frontend
+# 6. Ship the IDL to the frontend and backend
 cp target/idl/veri_bounty.json app/src/lib/veri_bounty_idl.json
-echo "📄 Copied IDL → app/src/lib/veri_bounty_idl.json"
+cp target/idl/veri_bounty.json backend/src/idl/veri_bounty.json
+echo "📄 Copied IDL → app/src/lib and backend/src/idl"
+
+# 7. Keep the validator pool above the rent minimum, so rounding dust can never
+#    block the last withdrawal, and give the AI auditor SOL for transaction fees.
+top_up() { # address, minimum SOL, label
+  local have
+  have=$(solana balance "$1" 2>/dev/null | awk '{print $1}')
+  if python3 -c "import sys; sys.exit(0 if ${have:-0} < $2 else 1)"; then
+    echo "💧 Funding $3 with $2 SOL"
+    solana transfer --allow-unfunded-recipient "$1" "$2" > /dev/null
+  fi
+}
+top_up "$(solana find-program-derived-address "$PROGRAM_ID" string:validator_pool | awk '{print $1}')" 0.01 "validator pool"
+AUDITOR=$(grep -A0 'TRUSTED_AUDITOR' programs/veri_bounty/src/lib.rs | grep -o 'pubkey!("[^"]*' | cut -d'"' -f2)
+top_up "$AUDITOR" 0.1 "AI auditor"
 
 echo ""
 echo "✅ Program deployed!"

@@ -6,6 +6,7 @@ import { Container, buttonClasses } from './components/ui';
 import HomePage from './pages/HomePage';
 import SubmitClaimPage from './pages/SubmitClaimPage';
 import BountyDetailPage from './pages/BountyDetailPage';
+import ValidatorsPage from './pages/ValidatorsPage';
 import MyProfilePage from './pages/MyProfilePage';
 
 const NotFound = () => (
@@ -27,6 +28,7 @@ const App = () => (
         <Route path="/" element={<HomePage />} />
         <Route path="/submit" element={<SubmitClaimPage />} />
         <Route path="/bounty/:id" element={<BountyDetailPage />} />
+        <Route path="/validators" element={<ValidatorsPage />} />
         <Route path="/profile" element={<MyProfilePage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
