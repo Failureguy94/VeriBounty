@@ -38,7 +38,7 @@ The resolver, a trusted wallet, decides only escalated bounties and reviews that
 
 ## Run it locally
 
-You need Node 20+, and Rust, Solana CLI and Anchor 0.30.1 for the program.
+You need Node 24, and for the program: Rust, Solana CLI 4.3+, `cargo install cargo-build-sbf`, and Anchor CLI 0.30.
 
 ```bash
 cd backend && cp .env.example .env && npm install && npm run dev   # set MONGODB_URI first
@@ -62,6 +62,8 @@ Their public keys are constants in `programs/veri_bounty/src/lib.rs`. To use you
 npm install && bash test.sh   # contract tests on a throwaway local validator
 bash deploy.sh                # build and upgrade the devnet program, and copy the IDL
 ```
+
+Solana accepts only SBPF v3 programs, so older Solana tools can't deploy this. Both scripts use the tools in `$SOLANA_TOOLS` if you keep a newer version next to an old one.
 
 Vercel deploys `app` and Render deploys `backend` (see `render.yaml`) from `main`. Without `AUDITOR_KEYPAIR` and `GEMINI_API_KEY` on Render, reviews wait 24 hours for the resolver.
 

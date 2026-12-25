@@ -7,6 +7,15 @@
 
 set -euo pipefail
 
+# Solana only accepts SBPF v3 programs, which needs Solana CLI 4.3+ and the
+# separate `cargo-build-sbf` crate. Use a side-by-side install if there is one.
+SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.local/share/solana/install/releases/4.5.2/solana-release/bin}"
+[ -d "$SOLANA_TOOLS" ] && export PATH="$SOLANA_TOOLS:$PATH"
+if ! cargo-build-sbf --help 2>&1 | grep -q 'v3'; then
+  echo "❌ cargo-build-sbf is too old to build SBPF v3. See \"Test and deploy\" in README.md."
+  exit 1
+fi
+
 PROGRAM_ID="36aWnuK3fcbHBXhuSDZcEwgnZhgcQKdB9Drgkj8twUMW"
 KEYPAIR="$HOME/.config/solana/id.json"
 PROGRAM_KEYPAIR="target/deploy/veri_bounty-keypair.json"
@@ -29,7 +38,11 @@ echo "💰 Balance: $(solana balance)"
 # 2. Always rebuild so the deployed binary matches the source
 echo ""
 echo "🔨 Building program..."
-anchor build --no-idl
+cargo-build-sbf --manifest-path programs/veri_bounty/Cargo.toml --arch v3 --sbf-out-dir target/deploy
+if ! readelf -h "$SO" | grep -q 'Flags:.*0x3'; then
+  echo "❌ $SO is not SBPF v3; the network would reject it after a full upload."
+  exit 1
+fi
 # Anchor 0.30.1 builds the IDL with the default `nightly`, whose proc_macro no
 # longer has `SourceFile`. Use the repo's pinned toolchain with nightly features.
 echo "📄 Building IDL..."

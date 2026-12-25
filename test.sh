@@ -1,18 +1,27 @@
 #!/bin/bash
 # Contract tests on a throwaway local validator. Never touches devnet.
-# Run from the repo root: bash test.sh   (after `anchor build` has produced target/idl and target/types)
+# Run from the repo root: bash test.sh   (needs target/idl and target/types; `deploy.sh` creates them)
 #
 # Builds a separate binary with the `short-window` feature so the 24h review
 # window can be tested; target/deploy is left alone.
 
 set -euo pipefail
 
+# Solana only accepts SBPF v3 programs, which needs Solana CLI 4.3+ and the
+# separate `cargo-build-sbf` crate. Use a side-by-side install if there is one.
+SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.local/share/solana/install/releases/4.5.2/solana-release/bin}"
+[ -d "$SOLANA_TOOLS" ] && export PATH="$SOLANA_TOOLS:$PATH"
+if ! cargo-build-sbf --help 2>&1 | grep -q 'v3'; then
+  echo "❌ cargo-build-sbf is too old to build SBPF v3. See \"Test and deploy\" in README.md."
+  exit 1
+fi
+
 PROGRAM_ID="36aWnuK3fcbHBXhuSDZcEwgnZhgcQKdB9Drgkj8twUMW"
 WALLET="${ANCHOR_WALLET:-$HOME/.config/solana/id.json}"
 URL="http://127.0.0.1:8899"
 WORK=$(mktemp -d)
 
-cargo build-sbf --manifest-path programs/veri_bounty/Cargo.toml --sbf-out-dir "$WORK/so" --features short-window
+cargo-build-sbf --manifest-path programs/veri_bounty/Cargo.toml --arch v3 --sbf-out-dir "$WORK/so" --features short-window
 
 solana-test-validator --reset --quiet --ledger "$WORK/ledger" \
   --mint "$(solana-keygen pubkey "$WALLET")" \
