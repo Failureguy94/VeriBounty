@@ -51,7 +51,7 @@ export const Section = ({
   <section className={className}>
     <div className="mb-4 flex items-baseline justify-between gap-4 border-b border-rule pb-2">
       <h2 className="eyebrow">{title}</h2>
-      {aside && <div className="text-xs text-ink-3">{aside}</div>}
+      {aside != null && <div className="text-xs text-ink-3">{aside}</div>}
     </div>
     {children}
   </section>

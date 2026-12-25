@@ -69,7 +69,13 @@ fi
 # 5. Deploy / upgrade
 echo ""
 echo "🚀 Deploying to Devnet..."
-solana program deploy --program-id "$PROGRAM_KEYPAIR" "$SO"
+# Upload to a buffer whose key we keep, so running the script again after an
+# interruption resumes the upload instead of stranding the buffer's rent.
+BUFFER_KEYPAIR="target/deploy/upload-buffer-keypair.json"
+[ -f "$BUFFER_KEYPAIR" ] || solana-keygen new --no-bip39-passphrase --silent -o "$BUFFER_KEYPAIR" > /dev/null
+solana program deploy --buffer "$BUFFER_KEYPAIR" --program-id "$PROGRAM_KEYPAIR" \
+  --with-compute-unit-price 10000 --max-sign-attempts 20 "$SO"
+rm -f "$BUFFER_KEYPAIR"
 
 # 6. Ship the IDL to the frontend and backend
 cp target/idl/veri_bounty.json app/src/lib/veri_bounty_idl.json

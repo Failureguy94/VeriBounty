@@ -22,7 +22,7 @@ const SEARCH_PROMPT = buildPrompt(
   "Always call Google Search before answering, even when you are sure you know the answer: your own memory does not count as a source, and an answer without search results is rejected."
 );
 const WIKIPEDIA_PROMPT = buildPrompt(
-  "Judge the claim only from the numbered Wikipedia extracts in the message. Your own memory does not count as a source. If the extracts do not settle the claim, answer \"unsure\".",
+  "Judge the claim only from the numbered Wikipedia extracts in the message. Your own memory does not count as a source. If the extracts do not settle the claim, answer \"unsure\". In the reasoning, name the articles and never mention extract numbers.",
   ', "used": [numbers of the extracts your answer relies on]'
 );
 
